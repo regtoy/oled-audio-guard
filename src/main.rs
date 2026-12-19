@@ -13,6 +13,7 @@ mod motion;
 mod mouse_lock;
 mod tizen;
 mod tray_ui;
+mod webos;
 mod window_mgr;
 mod wizard;
 

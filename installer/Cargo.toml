@@ -1,8 +1,8 @@
 [package]
 name = "oled-audio-guard-setup"
-version = "5.2.0"
+version = "5.3.0-beta.1"
 edition = "2021"
-description = "Redistributable Native Windows Setup Installer for OLED Audio Guard v5.2"
+description = "Redistributable Native Windows Setup Installer for OLED Audio Guard v5.3.0-beta.1"
 
 [[bin]]
 name = "OLEDAudioGuard-Setup"

@@ -12,6 +12,31 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const APP_VALUE_NAME: &str = "OLEDAudioGuard";
 const LEGACY_VALUES: [&str; 2] = ["SamsungOLEDAudioGuard", "G80SDAudioMode"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelMethod {
+    Tizen,
+    WebOs,
+    Blackout,
+}
+
+impl PanelMethod {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Tizen => "tizen",
+            Self::WebOs => "webos",
+            Self::Blackout => "blackout",
+        }
+    }
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tizen" => Some(Self::Tizen),
+            "webos" | "lg" | "lgwebos" => Some(Self::WebOs),
+            "blackout" | "black" => Some(Self::Blackout),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub language: Lang,
@@ -19,7 +44,7 @@ pub struct AppSettings {
     /// Empty string means Auto (Primary monitor if distinct from target, else largest other display).
     pub safe_display_id: String,
     pub setup_completed: bool,
-    pub use_tizen_picture_off: bool,
+    pub panel_method: PanelMethod,
     pub lock_cursor: bool,
     pub rescue_windows: bool,
     pub eco_60hz: bool,
@@ -37,7 +62,7 @@ impl Default for AppSettings {
             target_display_id: String::new(),
             safe_display_id: String::new(),
             setup_completed: false,
-            use_tizen_picture_off: true,
+            panel_method: PanelMethod::Tizen,
             lock_cursor: true,
             rescue_windows: true,
             eco_60hz: false,
@@ -129,6 +154,68 @@ impl TizenConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WebOsConfig {
+    pub ip: String,
+    pub client_key: String,
+    pub port: u16,
+    pub device_name: String,
+}
+
+impl Default for WebOsConfig {
+    fn default() -> Self {
+        Self {
+            ip: String::new(),
+            client_key: String::new(),
+            port: 3001,
+            device_name: String::new(),
+        }
+    }
+}
+
+impl WebOsConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.ip.is_empty() && !self.client_key.is_empty()
+    }
+
+    pub fn load() -> Self {
+        let path = app_data_dir().join("webos.json");
+        let Ok(txt) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let ip = extract_json_str(&txt, "ip");
+        let client_key = extract_json_str(&txt, "clientKey");
+        let port = extract_json_str(&txt, "port")
+            .parse::<u16>()
+            .unwrap_or(3001);
+        let device_name = extract_json_str(&txt, "deviceName");
+        Self {
+            ip,
+            client_key,
+            port: if port == 3000 { 3000 } else { 3001 },
+            device_name,
+        }
+    }
+
+    pub fn save(&self) -> bool {
+        let dir = app_data_dir();
+        let path = dir.join("webos.json");
+        let tmp = dir.join("webos.json.tmp");
+        let json = format!(
+            "{{\r\n  \"ip\": \"{}\",\r\n  \"clientKey\": \"{}\",\r\n  \"port\": \"{}\",\r\n  \"deviceName\": \"{}\"\r\n}}\r\n",
+            escape_json(&self.ip),
+            escape_json(&self.client_key),
+            self.port,
+            escape_json(&self.device_name),
+        );
+        if fs::write(&tmp, json).is_ok() {
+            fs::rename(&tmp, &path).is_ok()
+        } else {
+            false
+        }
+    }
+}
+
 fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -187,7 +274,18 @@ impl AppSettings {
                     "TargetDisplayId" => s.target_display_id = v.to_string(),
                     "SafeDisplayId" => s.safe_display_id = v.to_string(),
                     "SetupCompleted" => s.setup_completed = v == "1",
-                    "UseTizenPictureOff" => s.use_tizen_picture_off = v == "1",
+                    "PanelMethod" => {
+                        if let Some(pm) = PanelMethod::from_code(v) {
+                            s.panel_method = pm;
+                        }
+                    }
+                    "UseTizenPictureOff" => {
+                        s.panel_method = if v == "1" {
+                            PanelMethod::Tizen
+                        } else {
+                            PanelMethod::Blackout
+                        };
+                    }
                     "LockCursor" => s.lock_cursor = v == "1",
                     "RescueWindows" => s.rescue_windows = v == "1",
                     "Eco60Hz" => s.eco_60hz = v == "1",
@@ -223,12 +321,12 @@ impl AppSettings {
 
     pub fn serialize(&self) -> String {
         format!(
-            "Language={}\r\nTargetDisplayId={}\r\nSafeDisplayId={}\r\nSetupCompleted={}\r\nUseTizenPictureOff={}\r\nLockCursor={}\r\nRescueWindows={}\r\nEco60Hz={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nHotkeyModifiers={}\r\nHotkeyVk={}\r\n",
+            "Language={}\r\nTargetDisplayId={}\r\nSafeDisplayId={}\r\nSetupCompleted={}\r\nPanelMethod={}\r\nLockCursor={}\r\nRescueWindows={}\r\nEco60Hz={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nHotkeyModifiers={}\r\nHotkeyVk={}\r\n",
             self.language.code(),
             self.target_display_id,
             self.safe_display_id,
             if self.setup_completed { 1 } else { 0 },
-            if self.use_tizen_picture_off { 1 } else { 0 },
+            self.panel_method.code(),
             if self.lock_cursor { 1 } else { 0 },
             if self.rescue_windows { 1 } else { 0 },
             if self.eco_60hz { 1 } else { 0 },
@@ -372,7 +470,7 @@ mod tests {
             target_display_id: "DISPLAY_OLED_2".to_string(),
             safe_display_id: "DISPLAY_IPS_1".to_string(),
             setup_completed: true,
-            use_tizen_picture_off: false,
+            panel_method: PanelMethod::WebOs,
             lock_cursor: true,
             rescue_windows: false,
             eco_60hz: true,
@@ -387,7 +485,7 @@ mod tests {
         assert_eq!(parsed.target_display_id, "DISPLAY_OLED_2");
         assert_eq!(parsed.safe_display_id, "DISPLAY_IPS_1");
         assert!(parsed.setup_completed);
-        assert!(!parsed.use_tizen_picture_off);
+        assert_eq!(parsed.panel_method, PanelMethod::WebOs);
         assert!(parsed.lock_cursor);
         assert!(!parsed.rescue_windows);
         assert!(parsed.eco_60hz);
@@ -402,7 +500,7 @@ mod tests {
     fn test_legacy_settings_parse() {
         let legacy = "UseTizenPictureOff=1\r\nIndependentG8Idle=0\r\nAutoIdleMinutes=10\r\n";
         let parsed = AppSettings::parse(legacy);
-        assert!(parsed.use_tizen_picture_off);
+        assert_eq!(parsed.panel_method, PanelMethod::Tizen);
         assert!(!parsed.independent_oled_idle);
         assert_eq!(parsed.auto_idle_minutes, 10);
     }

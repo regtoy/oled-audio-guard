@@ -39,7 +39,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::audio;
 use crate::blackout::BlackoutWindow;
 use crate::config::{
-    is_startup_enabled, set_startup_enabled, to_wide, write_state_atomic, AppSettings, TizenConfig,
+    is_startup_enabled, set_startup_enabled, to_wide, write_state_atomic, AppSettings, PanelMethod,
+    TizenConfig, WebOsConfig,
 };
 use crate::display::{
     get_active_displays, has_fullscreen_window_on, is_os_display_required, os_idle_seconds,
@@ -52,7 +53,7 @@ use crate::identify;
 use crate::motion::MotionDetector;
 use crate::mouse_lock;
 use crate::tizen;
-use crate::window_mgr::WindowRescuer;
+use crate::webos;use crate::window_mgr::WindowRescuer;
 use crate::wizard;
 
 const HOTKEY_ID: i32 = 0x5150;
@@ -99,6 +100,7 @@ const CMD_IDENTIFY: usize = 1014;
 const CMD_SAFE_AUTO: usize = 1015;
 pub const CMD_HOTKEY_CFG: usize = 1016;
 const CMD_EXIT: usize = 1017;
+const CMD_METHOD_WEBOS: usize = 1018;
 const CMD_IDLE_BASE: usize = 1100;       // + minutes (0..240)
 const CMD_TARGET_DISP_BASE: usize = 1500; // + display index (0..31)
 const CMD_SAFE_DISP_BASE: usize = 1600;   // + display index (0..31)
@@ -135,6 +137,7 @@ struct SharedMonitorState {
     running: AtomicBool,
     sleep_source: AtomicU8,
     used_tizen: AtomicBool,
+    used_webos: AtomicBool,
     lang_code: AtomicU8,
     auto_idle_sec: AtomicU32,
     test_idle_override_sec: AtomicU32,
@@ -196,7 +199,10 @@ enum TizenJob {
     SendPictureOff(TizenConfig),
     SendExit(TizenConfig),
     CheckRemoteWake(TizenConfig),
-    FetchStatusDialog(TizenConfig, String, String, Lang),
+    WebOsOff(WebOsConfig),
+    WebOsOn(WebOsConfig),
+    WebOsCheckWake(WebOsConfig),
+    FetchStatusDialog(TizenConfig, WebOsConfig, PanelMethod, String, String, Lang),
 }
 
 struct AppController {
@@ -206,12 +212,14 @@ struct AppController {
     taskbar_created_msg: u32,
     settings: AppSettings,
     tizen_cfg: TizenConfig,
+    webos_cfg: WebOsConfig,
     topology: Option<DisplayTopology>,
     /// Snapshot of connected displays at the moment the tray context menu opened (for index dispatch).
     menu_displays: Vec<DisplayInfo>,
     saved_refresh_rate: u32,
     sleep_source: SleepSource,
     used_tizen: bool,
+    used_webos: bool,
     hotkey_ok: bool,
     active_hotkey: HotkeySpec,
     tray_icon_px: i32,
@@ -416,10 +424,12 @@ impl AppController {
             }
         }
         self.tizen_cfg = TizenConfig::load();
+        self.webos_cfg = WebOsConfig::load();
         self.wizard_hwnd = wizard::open_wizard(
             self.hwnd,
             self.settings.clone(),
             self.tizen_cfg.clone(),
+            self.webos_cfg.clone(),
             WM_APP_WIZARD_APPLIED,
             WM_APP_WIZARD_CLOSED,
         );
@@ -432,6 +442,7 @@ impl AppController {
         }
         self.settings = AppSettings::load();
         self.tizen_cfg = TizenConfig::load();
+        self.webos_cfg = WebOsConfig::load();
         self.refresh_displays();
         self.sync_shared_settings();
         self.shared
@@ -455,6 +466,7 @@ impl AppController {
         let is_manual = source == SleepSource::Manual;
 
         self.tizen_cfg = TizenConfig::load();
+        self.webos_cfg = WebOsConfig::load();
 
         if let Some(ref safe) = safe_opt {
             if is_manual && self.settings.rescue_windows {
@@ -494,16 +506,19 @@ impl AppController {
             }
         }
 
-        if self.settings.use_tizen_picture_off && self.tizen_cfg.is_configured() {
+        self.used_tizen = false;
+        self.used_webos = false;
+        if self.settings.panel_method == PanelMethod::Tizen && self.tizen_cfg.is_configured() {
             self.used_tizen = true;
             let _ = self
                 .tizen_tx
                 .send(TizenJob::SendPictureOff(self.tizen_cfg.clone()));
-        } else {
-            self.used_tizen = false;
-            if let Some(ref mut bo) = self.blackout {
-                bo.show_cover(target.bounds);
-            }
+        } else if self.settings.panel_method == PanelMethod::WebOs && self.webos_cfg.is_configured()
+        {
+            self.used_webos = true;
+            let _ = self.tizen_tx.send(TizenJob::WebOsOff(self.webos_cfg.clone()));
+        } else if let Some(ref mut bo) = self.blackout {
+            bo.show_cover(target.bounds);
         }
 
         self.sleep_source = source;
@@ -513,6 +528,9 @@ impl AppController {
         self.shared
             .used_tizen
             .store(self.used_tizen, Ordering::SeqCst);
+        self.shared
+            .used_webos
+            .store(self.used_webos, Ordering::SeqCst);
         self.shared
             .test_idle_override_sec
             .store(0, Ordering::SeqCst);
@@ -536,11 +554,14 @@ impl AppController {
 
         let was_sleeping = self.sleep_source != SleepSource::None;
         let need_wake = send_tizen_wake && self.used_tizen && self.tizen_cfg.is_configured();
+        let need_webos_wake = send_tizen_wake && self.used_webos && self.webos_cfg.is_configured();
 
         self.used_tizen = false;
+        self.used_webos = false;
         self.sleep_source = SleepSource::None;
         self.shared.sleep_source.store(0, Ordering::SeqCst);
         self.shared.used_tizen.store(false, Ordering::SeqCst);
+        self.shared.used_webos.store(false, Ordering::SeqCst);
         self.shared
             .test_idle_override_sec
             .store(0, Ordering::SeqCst);
@@ -565,6 +586,9 @@ impl AppController {
             let _ = self
                 .tizen_tx
                 .send(TizenJob::SendExit(self.tizen_cfg.clone()));
+        }
+        if need_webos_wake {
+            let _ = self.tizen_tx.send(TizenJob::WebOsOn(self.webos_cfg.clone()));
         }
 
         if was_sleeping {
@@ -629,7 +653,9 @@ impl AppController {
         }
         if fallback_needed && self.sleep_source != SleepSource::None {
             self.used_tizen = false;
+            self.used_webos = false;
             self.shared.used_tizen.store(false, Ordering::SeqCst);
+            self.shared.used_webos.store(false, Ordering::SeqCst);
             if let (Some(ref topo), Some(ref mut bo)) = (&self.topology, &mut self.blackout) {
                 bo.show_cover(topo.target.bounds);
             }
@@ -786,13 +812,19 @@ impl AppController {
             // Panel Off Method submenu
             AppendMenuW(
                 method_sub,
-                check(self.settings.use_tizen_picture_off),
+                check(self.settings.panel_method == PanelMethod::Tizen),
                 CMD_METHOD_TIZEN,
                 to_wide(s.menu_method_tizen).as_ptr(),
             );
             AppendMenuW(
                 method_sub,
-                check(!self.settings.use_tizen_picture_off),
+                check(self.settings.panel_method == PanelMethod::WebOs),
+                CMD_METHOD_WEBOS,
+                to_wide(s.menu_method_webos).as_ptr(),
+            );
+            AppendMenuW(
+                method_sub,
+                check(self.settings.panel_method == PanelMethod::Blackout),
                 CMD_METHOD_BLACKOUT,
                 to_wide(s.menu_method_blackout).as_ptr(),
             );
@@ -915,12 +947,17 @@ impl AppController {
                 }
             }
             CMD_METHOD_TIZEN => {
-                self.settings.use_tizen_picture_off = true;
+                self.settings.panel_method = PanelMethod::Tizen;
+                self.settings.save();
+                self.write_state_snapshot();
+            }
+            CMD_METHOD_WEBOS => {
+                self.settings.panel_method = PanelMethod::WebOs;
                 self.settings.save();
                 self.write_state_snapshot();
             }
             CMD_METHOD_BLACKOUT => {
-                self.settings.use_tizen_picture_off = false;
+                self.settings.panel_method = PanelMethod::Blackout;
                 self.settings.save();
                 self.write_state_snapshot();
             }
@@ -1016,7 +1053,7 @@ impl AppController {
                     format!("{} ({})", self.current_hotkey_label(), s.hk_status_conflict)
                 };
                 let pre = format!(
-                    "{} v5.2\n\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {:.1}%\n{}: {}\n{}: {} ms",
+                    "{} v5.3-beta.1\n\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {:.1}%\n{}: {}\n{}: {} ms",
                     s.app_name,
                     s.st_state,
                     if self.sleep_source != SleepSource::None { s.st_panel_off } else { s.st_display_on },
@@ -1025,7 +1062,11 @@ impl AppController {
                     s.st_safe_display,
                     safe_lbl,
                     s.st_method,
-                    if self.settings.use_tizen_picture_off { s.menu_method_tizen } else { s.menu_method_blackout },
+                    match self.settings.panel_method {
+                        PanelMethod::Tizen => s.menu_method_tizen,
+                        PanelMethod::WebOs => s.menu_method_webos,
+                        PanelMethod::Blackout => s.menu_method_blackout,
+                    },
                     s.st_auto_timer,
                     passive_str,
                     s.st_media_guard,
@@ -1039,6 +1080,8 @@ impl AppController {
                 );
                 let _ = self.tizen_tx.send(TizenJob::FetchStatusDialog(
                     self.tizen_cfg.clone(),
+                    WebOsConfig::load(),
+                    self.settings.panel_method,
                     pre,
                     target_name,
                     lang,
@@ -1094,6 +1137,8 @@ impl AppController {
         };
         let mode_str = if self.sleep_source == SleepSource::None {
             "DisplayOn".to_string()
+        } else if self.used_webos {
+            format!("WebOSScreenOff_{}", self.sleep_source.label())
         } else if self.used_tizen {
             format!("TizenHardwarePictureOff_{}", self.sleep_source.label())
         } else {
@@ -1116,7 +1161,7 @@ impl AppController {
         };
 
         let txt = format!(
-            "Version=5.2-Rust\r\nLanguage={}\r\nTrayIconPx={}\r\nColdStartMs={}\r\nDisplayCount={}\r\nTargetDisplay={}\r\nSafeDisplay={}\r\nMode={}\r\nSleepSource={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nOledPassiveSeconds={:.1}/{}\r\nOsDisplayRequired={}\r\nOledMotionPct={:.2}% ({}ms)\r\nLastActivityReason={}\r\nTizenIP={}\r\nTizenLastCmd={}\r\nHotkey={} ({})\r\nTargetAudio={}\r\nCursorLock={}\r\nRescuedWindows={}\r\n",
+            "Version=5.3.0-beta.1-Rust\r\nLanguage={}\r\nTrayIconPx={}\r\nColdStartMs={}\r\nDisplayCount={}\r\nTargetDisplay={}\r\nSafeDisplay={}\r\nMode={}\r\nSleepSource={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nOledPassiveSeconds={:.1}/{}\r\nOsDisplayRequired={}\r\nOledMotionPct={:.2}% ({}ms)\r\nLastActivityReason={}\r\nTizenIP={}\r\nTizenLastCmd={}\r\nWebOsIP={}\r\nHotkey={} ({})\r\nTargetAudio={}\r\nCursorLock={}\r\nRescuedWindows={}\r\n",
             self.settings.language.code(),
             self.tray_icon_px,
             self.cold_start_ms,
@@ -1136,6 +1181,7 @@ impl AppController {
             tel.last_reason,
             if self.tizen_cfg.is_configured() { &self.tizen_cfg.ip } else { "NotConfigured" },
             tel.last_tizen_cmd,
+            if self.webos_cfg.is_configured() { &self.webos_cfg.ip } else { "NotConfigured" },
             self.current_hotkey_label(),
             if !self.active_hotkey.is_enabled() {
                 "Disabled"
@@ -1254,7 +1300,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_APP_REMOTE_WOKE => {
-            if app.sleep_source != SleepSource::None && app.used_tizen {
+            if app.sleep_source != SleepSource::None && (app.used_tizen || app.used_webos) {
                 app.restore_all(false);
             }
             0
@@ -1399,23 +1445,70 @@ fn spawn_tizen_worker(
                             }
                         }
                     }
-                    TizenJob::FetchStatusDialog(cfg, prefix, target_name, lang) => {
+                    TizenJob::WebOsOff(cfg) => {
+                        let res = webos::turn_off_screen(&cfg);
+                        if let Ok(mut tel) = shared.telemetry.lock() {
+                            match res {
+                                Ok(s) => {
+                                    tel.last_tizen_cmd = s;
+                                    tel.tizen_picture_off_failed = false;
+                                }
+                                Err(e) => {
+                                    tel.last_tizen_cmd = e;
+                                    tel.tizen_picture_off_failed = true;
+                                }
+                            }
+                        }
+                        unsafe {
+                            PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, 0, 0);
+                        }
+                    }
+                    TizenJob::WebOsOn(cfg) => {
+                        let res = webos::turn_on_screen(&cfg);
+                        if let Ok(mut tel) = shared.telemetry.lock() {
+                            tel.last_tizen_cmd = match res {
+                                Ok(s) => s,
+                                Err(e) => e,
+                            };
+                        }
+                        unsafe {
+                            PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, 0, 0);
+                        }
+                    }
+                    TizenJob::WebOsCheckWake(cfg) => {
+                        if webos::get_power_state(&cfg).as_deref() == Some("on")
+                            && shared.sleep_source.load(Ordering::Relaxed) != 0
+                        {
+                            unsafe {
+                                PostMessageW(hwnd_raw as HWND, WM_APP_REMOTE_WOKE, 0, 0);
+                            }
+                        }
+                    }
+                    TizenJob::FetchStatusDialog(cfg, wcfg, method, prefix, target_name, lang) => {
                         let s = tr(lang);
-                        let pstate = if !cfg.is_configured() {
-                            s.st_not_paired.to_string()
+                        let (label, link_line) = if method == PanelMethod::WebOs {
+                            let line = if wcfg.is_configured() {
+                                let p = webos::get_power_state(&wcfg)
+                                    .unwrap_or_else(|| s.st_unreachable.to_string());
+                                format!("{} ({})", wcfg.ip, p)
+                            } else {
+                                s.st_not_paired.to_string()
+                            };
+                            (s.st_webos, line)
                         } else {
-                            tizen::get_power_state(&cfg)
-                                .unwrap_or_else(|| s.st_unreachable.to_string())
+                            let line = if cfg.is_configured() {
+                                let p = tizen::get_power_state(&cfg)
+                                    .unwrap_or_else(|| s.st_unreachable.to_string());
+                                format!("{} ({})", cfg.ip, p)
+                            } else {
+                                s.st_not_paired.to_string()
+                            };
+                            (s.st_tizen, line)
                         };
                         let aud = audio::get_target_audio_status(&target_name, lang);
-                        let tizen_line = if cfg.is_configured() {
-                            format!("{} ({})", cfg.ip, pstate)
-                        } else {
-                            s.st_not_paired.to_string()
-                        };
                         let full = format!(
                             "{}\n\n{}: {}\n{}: {}",
-                            prefix, s.st_tizen, tizen_line, s.st_audio, aud
+                            prefix, label, link_line, s.st_audio, aud
                         );
                         if let Ok(mut tel) = shared.telemetry.lock() {
                             tel.cached_audio_status = aud;
@@ -1496,6 +1589,13 @@ fn spawn_monitor_worker(
                         let cfg = TizenConfig::load();
                         if cfg.is_configured() {
                             let _ = tizen_tx.send(TizenJob::CheckRemoteWake(cfg));
+                        }
+                    }
+                    if shared.used_webos.load(Ordering::Relaxed) && slept_sec >= 3.0 && tick % 2 == 0
+                    {
+                        let cfg = WebOsConfig::load();
+                        if cfg.is_configured() {
+                            let _ = tizen_tx.send(TizenJob::WebOsCheckWake(cfg));
                         }
                     }
 
@@ -1712,6 +1812,7 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
             running: AtomicBool::new(true),
             sleep_source: AtomicU8::new(0),
             used_tizen: AtomicBool::new(false),
+            used_webos: AtomicBool::new(false),
             lang_code: AtomicU8::new(if settings.language == Lang::Tr { 0 } else { 1 }),
             auto_idle_sec: AtomicU32::new(settings.auto_idle_minutes * 60),
             test_idle_override_sec: AtomicU32::new(0),
@@ -1738,11 +1839,13 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
             taskbar_created_msg: taskbar_msg,
             settings,
             tizen_cfg,
+            webos_cfg: WebOsConfig::load(),
             topology: None,
             menu_displays: Vec::new(),
             saved_refresh_rate: 0,
             sleep_source: SleepSource::None,
             used_tizen: false,
+            used_webos: false,
             hotkey_ok: false,
             active_hotkey: init_hk,
             tray_icon_px: tray_px,

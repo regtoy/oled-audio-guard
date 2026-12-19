@@ -1,6 +1,6 @@
 [package]
 name = "oled-audio-guard"
-version = "5.2.0"
+version = "5.3.0-beta.1"
 edition = "2021"
 description = "ISO/IEC 25010 compliant native Rust Windows service for multi-monitor OLED & Tizen Audio-Only and Smart Burn-In Protection"
 
