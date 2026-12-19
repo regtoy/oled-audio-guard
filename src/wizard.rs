@@ -65,6 +65,7 @@ const ID_CHK_AUTOWAKE: usize = 2404;
 const ID_CHK_LOCKCURSOR: usize = 2405;
 const ID_CHK_RESCUE: usize = 2406;
 const ID_CHK_STARTUP: usize = 2407;
+const ID_BTN_WIZ_HOTKEY: usize = 2408;
 
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
@@ -164,6 +165,7 @@ struct WizardState {
     s4_chk_lockcursor: HWND,
     s4_chk_rescue: HWND,
     s4_chk_startup: HWND,
+    s4_btn_hotkey: HWND,
     s4_ready_lbl: HWND,
 }
 
@@ -347,6 +349,13 @@ impl WizardState {
         Self::set_text(self.s4_chk_lockcursor, s.menu_lock_cursor);
         Self::set_text(self.s4_chk_rescue, s.menu_rescue_windows);
         Self::set_text(self.s4_chk_startup, s.menu_startup);
+        let cur_hk = AppSettings::load()
+            .hotkey_spec()
+            .format_label(self.settings.language);
+        Self::set_text(
+            self.s4_btn_hotkey,
+            &format!("{} ({})", s.menu_hotkey_cfg, cur_hk),
+        );
         Self::set_text(self.s4_ready_lbl, s.wiz_s4_ready);
 
         unsafe {
@@ -459,6 +468,7 @@ impl WizardState {
             self.s4_chk_lockcursor,
             self.s4_chk_rescue,
             self.s4_chk_startup,
+            self.s4_btn_hotkey,
             self.s4_ready_lbl,
         ];
 
@@ -761,6 +771,10 @@ impl WizardState {
         self.settings.auto_wake_on_activity = Self::is_checked(self.s4_chk_autowake);
         self.settings.lock_cursor = Self::is_checked(self.s4_chk_lockcursor);
         self.settings.rescue_windows = Self::is_checked(self.s4_chk_rescue);
+        // Preserve any custom hotkey saved via Hotkey dialog while Wizard was open
+        let latest = AppSettings::load();
+        self.settings.hotkey_mods = latest.hotkey_mods;
+        self.settings.hotkey_vk = latest.hotkey_vk;
         self.settings.setup_completed = true;
         self.settings.save();
 
@@ -1047,6 +1061,14 @@ unsafe extern "system" fn wizard_wnd_proc(
                         wiz.settings.auto_idle_minutes = IDLE_OPTIONS[sel];
                     }
                 }
+                ID_BTN_WIZ_HOTKEY => {
+                    PostMessageW(
+                        wiz.parent_hwnd,
+                        WM_COMMAND,
+                        crate::tray_ui::CMD_HOTKEY_CFG,
+                        0,
+                    );
+                }
                 _ => {}
             }
             0
@@ -1312,7 +1334,11 @@ pub fn open_wizard(
         );
         let s4_chk_startup = create_ctl(
             hwnd, "BUTTON", "", WS_TABSTOP | BS_AUTOCHECKBOX as u32, 0,
-            sc(28), sc(302), sc(510), sc(24), ID_CHK_STARTUP, font_body,
+            sc(28), sc(302), sc(260), sc(24), ID_CHK_STARTUP, font_body,
+        );
+        let s4_btn_hotkey = create_ctl(
+            hwnd, "BUTTON", "", WS_TABSTOP | BS_PUSHBUTTON as u32, 0,
+            sc(300), sc(298), sc(252), sc(30), ID_BTN_WIZ_HOTKEY, font_body,
         );
         let s4_ready_lbl = create_ctl(
             hwnd, "STATIC", "", 0, 0,
@@ -1405,6 +1431,7 @@ pub fn open_wizard(
             s4_chk_lockcursor,
             s4_chk_rescue,
             s4_chk_startup,
+            s4_btn_hotkey,
             s4_ready_lbl,
         });
 

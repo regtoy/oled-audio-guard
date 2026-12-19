@@ -14,7 +14,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](LICENSE)
 [![ISO/IEC 25010](https://img.shields.io/badge/Standard-ISO%2FIEC%2025010-10b981?style=flat-square)](#-isoiec-25010--microsoft-performance-benchmarks)
 
-[English](#-english) &nbsp;•&nbsp; [Türkçe](#-türkçe) &nbsp;•&nbsp; [Download v5.1.0](https://github.com/regtoy/oled-audio-guard/releases/latest) &nbsp;•&nbsp; [Benchmarks](#-isoiec-25010--microsoft-performance-benchmarks)
+[English](#-english) &nbsp;•&nbsp; [Türkçe](#-türkçe) &nbsp;•&nbsp; [Download v5.2.0](https://github.com/regtoy/oled-audio-guard/releases/latest) &nbsp;•&nbsp; [Benchmarks](#-isoiec-25010--microsoft-performance-benchmarks)
 
 </div>
 
@@ -35,13 +35,14 @@
   </tr>
   <tr>
     <td align="center">
-      <img src="docs/identify-badge.png" alt="Display Identifier Badge" width="320" /><br />
-      <sub><b>Visual Display Identification</b> — Non-activating Windows 11 badges across all physical screens</sub>
+      <img src="docs/hotkey-dialog.png" alt="Custom Global Hotkey Dialog" width="380" /><br />
+      <sub><b>Custom Global Hotkey</b> — Conflict-free key recorder in <code>Options → Hotkey...</code></sub>
     </td>
     <td align="center">
-      <img src="docs/icon-active.png" width="56" alt="Display On Tray Icon" /> &nbsp;&nbsp;&nbsp;
-      <img src="docs/icon-audio-only.png" width="56" alt="Audio-Only Tray Icon" /><br />
-      <sub><b>High-DPI System Tray Icons</b> — 4×4 MSAA SDF rendered at exact taskbar DPI (Active vs. Audio-Only)</sub>
+      <img src="docs/identify-badge.png" alt="Display Identifier Badge" width="300" /><br /><br />
+      <img src="docs/icon-active.png" width="48" alt="Display On Tray Icon" /> &nbsp;&nbsp;&nbsp;
+      <img src="docs/icon-audio-only.png" width="48" alt="Audio-Only Tray Icon" /><br />
+      <sub><b>Display Identification & High-DPI Icons</b> — 4×4 MSAA SDF at exact taskbar DPI</sub>
     </td>
   </tr>
 </table>
@@ -57,7 +58,8 @@ Modern OLED monitors and TVs often carry your primary speakers or headphone/soun
 
 **OLED Audio Guard** solves both problems natively with zero background bloat:
 
-- **Audio-Only Panel Off (`Ctrl + Alt + G`)**
+- **Audio-Only Panel Off (Customizable Global Hotkey — default `Ctrl + Alt + G`)**
+  - **Conflict-Free Custom Hotkey (`Options → Hotkey...`):** Bind any preferred key combination (e.g., `Ctrl + Shift + O`, `Alt + F9`) or disable the shortcut entirely. Live OS conflict detection warns immediately if another app already claims a shortcut without losing your previous working binding.
   - **Samsung Tizen Displays (Hardware Panel Off):** Sends native local TLS WebSocket `KEY_PICTURE_OFF` over port `8002`, physically shutting down the OLED panel (`PowerState = pictureoff`) while keeping DisplayPort/HDMI audio active. Automatic wake synchronization detects if you wake the monitor with the physical remote.
   - **All Other OLED Displays (Universal 0 ms Blackout):** Displays a zero-VRAM true-black (`#000000`, 0-nit pixel-off) borderless curtain with hidden cursor — compatible with LG, ASUS, MSI, Dell/Alienware, Gigabyte, Sony, Philips, and any other OLED display.
 - **Universal Multi-Monitor Engine (1, 2, 3+ Displays)**
@@ -82,10 +84,10 @@ Modern OLED monitors and TVs often carry your primary speakers or headphone/soun
 
 ### Installation
 
-1. Download **`OLEDAudioGuard-v5.1.0-Setup-x64.exe`** from the [**Latest Release**](https://github.com/regtoy/oled-audio-guard/releases/latest).
+1. Download **`OLEDAudioGuard-v5.2.0-Setup-x64.exe`** from the [**Latest Release**](https://github.com/regtoy/oled-audio-guard/releases/latest).
 2. Run the installer — **no administrator (UAC) privileges required** (installs per-user to `%LOCALAPPDATA%\Programs\OLED Audio Guard` with Start Menu shortcut & Windows Apps uninstaller).
 3. Follow the **Setup Wizard** to select your target display, safe display, and (optionally) scan & pair your Samsung Tizen display on the local network.
-4. Prefer portable usage? Download **`OLEDAudioGuard-v5.1.0-Portable-x64.zip`**, extract, and run `OLEDAudioGuard.exe`.
+4. Prefer portable usage? Download **`OLEDAudioGuard-v5.2.0-Portable-x64.zip`**, extract, and run `OLEDAudioGuard.exe`.
 
 > **Tip (Windows 11 Taskbar):** Drag the OLED Audio Guard icon out of the `^` overflow tray onto your taskbar to keep live status visible at a glance.
 
@@ -100,7 +102,8 @@ Modern OLED monitör ve TV'lerde hoparlör ya da ses sistemi bağlantısı Displ
 
 **OLED Audio Guard**, tek bir hafif native Rust uygulaması ile bu sorunu çözer:
 
-- **Sadece Ses Modu (`Ctrl + Alt + G`)**
+- **Sadece Ses Modu (Özelleştirilebilir Kısayol — varsayılan `Ctrl + Alt + G`)**
+  - **Çakışma Korumalı Kısayol Belirleme (`Seçenekler → Kısayol Tuşu...`):** Sisteminizde başka bir uygulama ile çakışma olmaması için istediğiniz tuş kombinasyonunu (ör. `Ctrl + Shift + O`, `Alt + F9`) atayabilir veya kısayolu tamamen kapatabilirsiniz. Canlı çakışma denetimi dolu olan kombinasyonları anında bildirir.
   - **Samsung Tizen Donanım Panel Kapatma:** Yerel ağ üzerinden güvenli WinHTTP TLS WebSocket (`wss://<IP>:8002`) ile `KEY_PICTURE_OFF` komutunu gönderir; panel fiziksel olarak kapanırken (`PowerState = pictureoff`) DisplayPort/HDMI ses çıkışı kesintisiz çalışmaya devam eder. Monitörü fiziksel kumandayla açtığınızda durum otomatik senkronize edilir.
   - **Tüm OLED Ekranlar İçin Anlık Siyah Ekran (0 ms):** Tizen olmayan tüm OLED monitörlerde (LG, ASUS, MSI, Dell/Alienware, Gigabyte vb.) imleci gizleyen 0-nit gerçek siyah perdeyle pikselleri tamamen kapatır.
 - **Evrensel Çoklu Ekran Mimarisi (1, 2, 3+ Monitör)**
@@ -117,10 +120,10 @@ Modern OLED monitör ve TV'lerde hoparlör ya da ses sistemi bağlantısı Displ
 
 ### Kurulum
 
-1. [**Son Sürüm (Releases)**](https://github.com/regtoy/oled-audio-guard/releases/latest) sayfasından **`OLEDAudioGuard-v5.1.0-Setup-x64.exe`** dosyasını indirin.
+1. [**Son Sürüm (Releases)**](https://github.com/regtoy/oled-audio-guard/releases/latest) sayfasından **`OLEDAudioGuard-v5.2.0-Setup-x64.exe`** dosyasını indirin.
 2. Çalıştırın (**yönetici izni gerektirmez**; Başlat Menüsü kısayolu ve Program Ekle/Kaldır desteğiyle kurulur).
 3. Açılan **Kurulum Sihirbazı** ile ekranlarınızı seçip isteğe bağlı Tizen eşleştirmesini tamamlayın.
-4. Kurulumsuz kullanım için **`OLEDAudioGuard-v5.1.0-Portable-x64.zip`** paketini kullanabilirsiniz.
+4. Kurulumsuz kullanım için **`OLEDAudioGuard-v5.2.0-Portable-x64.zip`** paketini kullanabilirsiniz.
 
 ---
 
@@ -128,7 +131,7 @@ Modern OLED monitör ve TV'lerde hoparlör ya da ses sistemi bağlantısı Displ
 
 Measured live on Windows 11 Pro 26H2 (Dual 4K @ 150% DPI) after running Setup Wizard, Display Identification, and Tizen hardware sleep/wake cycles:
 
-| Metric | Microsoft / ISO 25010 Target | Measured (v5.1.0) | Status |
+| Metric | Microsoft / ISO 25010 Target | Measured (v5.2.0) | Status |
 | :--- | :--- | :--- | :---: |
 | **Cold Start** | `< 1500 ms` | **8 – 12 ms** | Pass |
 | **Input Latency (IPC + Rescue + Hook)** | `< 50 ms` | **17.9 ms** | Pass |
@@ -163,12 +166,13 @@ flowchart LR
 
 | Shortcut / Flag | Action |
 | :--- | :--- |
-| `Ctrl + Alt + G` *(fallback: `Ctrl + Alt + F12`)* | Toggle Audio-Only / Panel Off mode |
+| `Ctrl + Alt + G` *(customizable in `Options → Hotkey...`)* | Toggle Audio-Only / Panel Off mode |
 | `Ctrl + Shift` *(hold while locked)* | Temporarily allow cursor onto sleeping monitor |
 | `OLEDAudioGuard.exe --toggle` | Toggle Audio-Only mode via IPC |
 | `OLEDAudioGuard.exe --audio-only` | Enter Audio-Only / Panel Off mode |
 | `OLEDAudioGuard.exe --display-on` | Wake display and restore rescued windows |
 | `OLEDAudioGuard.exe --wizard` | Open Setup Wizard |
+| `OLEDAudioGuard.exe --hotkey` | Open Global Hotkey configuration dialog |
 | `OLEDAudioGuard.exe --identify` | Flash visual identification badges on all displays |
 | `OLEDAudioGuard.exe --quit` | Wake display cleanly and exit |
 | `OLEDAudioGuard-Setup.exe --silent` | Unattended per-user installation |

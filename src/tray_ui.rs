@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_F12, VK_G,
+    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -45,6 +45,7 @@ use crate::display::{
     get_active_displays, has_fullscreen_window_on, is_os_display_required, os_idle_seconds,
     resolve_topology, set_refresh_rate, Bounds, DisplayInfo, DisplayTopology,
 };
+use crate::hotkey::{self, HotkeySpec, DEFAULT_HOTKEY_MODS, FALLBACK_HOTKEY_VK};
 use crate::i18n::{tr, Lang};
 use crate::icon;
 use crate::identify;
@@ -66,6 +67,8 @@ const WM_APP_REMOTE_WOKE: u32 = WM_APP + 6;
 const WM_APP_STATUS_READY: u32 = WM_APP + 7;
 const WM_APP_WIZARD_APPLIED: u32 = WM_APP + 8;
 const WM_APP_WIZARD_CLOSED: u32 = WM_APP + 9;
+const WM_APP_HOTKEY_SAVED: u32 = WM_APP + 10;
+const WM_APP_HOTKEY_CLOSED: u32 = WM_APP + 11;
 
 // IPC command codes
 pub const IPC_TOGGLE: usize = 1;
@@ -73,9 +76,10 @@ pub const IPC_AUDIO_ONLY: usize = 2;
 pub const IPC_DISPLAY_ON: usize = 3;
 pub const IPC_WIZARD: usize = 4;
 pub const IPC_IDENTIFY: usize = 5;
-pub const IPC_TEST_IDLE_6S: usize = 6;
-pub const IPC_REFRESH_STATE: usize = 7;
-pub const IPC_QUIT: usize = 8;
+pub const IPC_HOTKEY: usize = 6;
+pub const IPC_TEST_IDLE_6S: usize = 7;
+pub const IPC_REFRESH_STATE: usize = 8;
+pub const IPC_QUIT: usize = 9;
 
 // Native menu command IDs
 const CMD_TOGGLE: usize = 1001;
@@ -93,7 +97,8 @@ const CMD_LANG_TR: usize = 1012;
 const CMD_LANG_EN: usize = 1013;
 const CMD_IDENTIFY: usize = 1014;
 const CMD_SAFE_AUTO: usize = 1015;
-const CMD_EXIT: usize = 1016;
+pub const CMD_HOTKEY_CFG: usize = 1016;
+const CMD_EXIT: usize = 1017;
 const CMD_IDLE_BASE: usize = 1100;       // + minutes (0..240)
 const CMD_TARGET_DISP_BASE: usize = 1500; // + display index (0..31)
 const CMD_SAFE_DISP_BASE: usize = 1600;   // + display index (0..31)
@@ -197,6 +202,7 @@ enum TizenJob {
 struct AppController {
     hwnd: HWND,
     wizard_hwnd: HWND,
+    hotkey_dlg_hwnd: HWND,
     taskbar_created_msg: u32,
     settings: AppSettings,
     tizen_cfg: TizenConfig,
@@ -207,7 +213,7 @@ struct AppController {
     sleep_source: SleepSource,
     used_tizen: bool,
     hotkey_ok: bool,
-    hotkey_label: &'static str,
+    active_hotkey: HotkeySpec,
     tray_icon_px: i32,
     icon_on: HICON,
     icon_sleep: HICON,
@@ -282,6 +288,64 @@ impl AppController {
             .store(self.settings.auto_wake_on_activity, Ordering::Relaxed);
     }
 
+    fn current_hotkey_label(&self) -> String {
+        self.active_hotkey.format_label(self.settings.language)
+    }
+
+    fn register_configured_hotkey(&mut self) {
+        unsafe {
+            UnregisterHotKey(self.hwnd, HOTKEY_ID);
+        }
+        let spec = self.settings.hotkey_spec();
+        if !spec.is_enabled() {
+            self.active_hotkey = spec;
+            self.hotkey_ok = true;
+            return;
+        }
+        unsafe {
+            if RegisterHotKey(self.hwnd, HOTKEY_ID, spec.mods | MOD_NOREPEAT, spec.vk) != 0 {
+                self.active_hotkey = spec;
+                self.hotkey_ok = true;
+                return;
+            }
+            // Only auto-fallback to Ctrl+Alt+F12 when the user is still on untouched default Ctrl+Alt+G
+            if spec.is_default()
+                && RegisterHotKey(
+                    self.hwnd,
+                    HOTKEY_ID,
+                    DEFAULT_HOTKEY_MODS | MOD_NOREPEAT,
+                    FALLBACK_HOTKEY_VK,
+                ) != 0
+            {
+                self.active_hotkey = HotkeySpec {
+                    mods: DEFAULT_HOTKEY_MODS,
+                    vk: FALLBACK_HOTKEY_VK,
+                };
+                self.hotkey_ok = true;
+                return;
+            }
+        }
+        self.active_hotkey = spec;
+        self.hotkey_ok = false;
+    }
+
+    fn open_or_focus_hotkey_dlg(&mut self) {
+        unsafe {
+            if !self.hotkey_dlg_hwnd.is_null() && IsWindow(self.hotkey_dlg_hwnd) != 0 {
+                SetForegroundWindow(self.hotkey_dlg_hwnd);
+                return;
+            }
+        }
+        self.hotkey_dlg_hwnd = hotkey::open_hotkey_dialog(
+            self.hwnd,
+            HOTKEY_ID,
+            self.settings.hotkey_spec(),
+            self.settings.language,
+            WM_APP_HOTKEY_SAVED,
+            WM_APP_HOTKEY_CLOSED,
+        );
+    }
+
     fn add_or_update_tray(&self, add: bool) {
         let s = tr(self.settings.language);
         let disp_short = self
@@ -289,6 +353,7 @@ impl AppController {
             .as_ref()
             .map(|t| t.target.display_name())
             .unwrap_or("Display");
+        let hk_lbl = self.current_hotkey_label();
         unsafe {
             let mut nid: NOTIFYICONDATAW = zeroed();
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -303,7 +368,11 @@ impl AppController {
             };
             let tip = match self.sleep_source {
                 SleepSource::Manual => {
-                    format!("{} ({}) — {}", disp_short, s.tip_audio_only, self.hotkey_label)
+                    if self.active_hotkey.is_enabled() {
+                        format!("{} ({}) — {}", disp_short, s.tip_audio_only, hk_lbl)
+                    } else {
+                        format!("{} ({})", disp_short, s.tip_audio_only)
+                    }
                 }
                 SleepSource::AutoPcIdle | SleepSource::AutoOledPassive => {
                     format!("{} — {}", disp_short, s.tip_oled_sleep)
@@ -598,10 +667,16 @@ impl AppController {
             let lang_sub = CreatePopupMenu();
 
             // Primary action
-            let toggle_txt = if self.sleep_source != SleepSource::None {
-                format!("{}   ({})", s.menu_display_on, self.hotkey_label)
+            let hk_lbl = self.current_hotkey_label();
+            let toggle_base = if self.sleep_source != SleepSource::None {
+                s.menu_display_on
             } else {
-                format!("{}   ({})", s.menu_audio_only, self.hotkey_label)
+                s.menu_audio_only
+            };
+            let toggle_txt = if self.active_hotkey.is_enabled() && self.hotkey_ok {
+                format!("{}   ({})", toggle_base, hk_lbl)
+            } else {
+                toggle_base.to_string()
             };
             AppendMenuW(
                 menu,
@@ -748,6 +823,13 @@ impl AppController {
                 to_wide(s.menu_eco_60hz).as_ptr(),
             );
             AppendMenuW(opt_sub, MF_SEPARATOR, 0, null());
+            let hk_menu_lbl = format!("{}  ({})", s.menu_hotkey_cfg, self.current_hotkey_label());
+            AppendMenuW(
+                opt_sub,
+                MF_STRING,
+                CMD_HOTKEY_CFG,
+                to_wide(&hk_menu_lbl).as_ptr(),
+            );
             AppendMenuW(
                 opt_sub,
                 check(is_startup_enabled()),
@@ -895,6 +977,7 @@ impl AppController {
                 self.write_state_snapshot();
             }
             CMD_WIZARD => self.open_or_focus_wizard(),
+            CMD_HOTKEY_CFG => self.open_or_focus_hotkey_dlg(),
             CMD_STATUS => {
                 let lang = self.settings.language;
                 let s = tr(lang);
@@ -925,8 +1008,15 @@ impl AppController {
                     .as_ref()
                     .map(|t| t.target.friendly_name.clone())
                     .unwrap_or_default();
+                let hk_status = if !self.active_hotkey.is_enabled() {
+                    s.hk_none.to_string()
+                } else if self.hotkey_ok {
+                    self.current_hotkey_label()
+                } else {
+                    format!("{} ({})", self.current_hotkey_label(), s.hk_status_conflict)
+                };
                 let pre = format!(
-                    "{} v5.1\n\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {:.1}%\n{}: {}\n{}: {} ms",
+                    "{} v5.2\n\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {:.1}%\n{}: {}\n{}: {} ms",
                     s.app_name,
                     s.st_state,
                     if self.sleep_source != SleepSource::None { s.st_panel_off } else { s.st_display_on },
@@ -943,7 +1033,7 @@ impl AppController {
                     s.st_motion,
                     tel.motion_pct,
                     s.st_hotkey,
-                    self.hotkey_label,
+                    hk_status,
                     s.st_startup_time,
                     self.cold_start_ms,
                 );
@@ -1026,7 +1116,7 @@ impl AppController {
         };
 
         let txt = format!(
-            "Version=5.1-Rust\r\nLanguage={}\r\nTrayIconPx={}\r\nColdStartMs={}\r\nDisplayCount={}\r\nTargetDisplay={}\r\nSafeDisplay={}\r\nMode={}\r\nSleepSource={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nOledPassiveSeconds={:.1}/{}\r\nOsDisplayRequired={}\r\nOledMotionPct={:.2}% ({}ms)\r\nLastActivityReason={}\r\nTizenIP={}\r\nTizenLastCmd={}\r\nHotkey={} ({})\r\nTargetAudio={}\r\nCursorLock={}\r\nRescuedWindows={}\r\n",
+            "Version=5.2-Rust\r\nLanguage={}\r\nTrayIconPx={}\r\nColdStartMs={}\r\nDisplayCount={}\r\nTargetDisplay={}\r\nSafeDisplay={}\r\nMode={}\r\nSleepSource={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nOledPassiveSeconds={:.1}/{}\r\nOsDisplayRequired={}\r\nOledMotionPct={:.2}% ({}ms)\r\nLastActivityReason={}\r\nTizenIP={}\r\nTizenLastCmd={}\r\nHotkey={} ({})\r\nTargetAudio={}\r\nCursorLock={}\r\nRescuedWindows={}\r\n",
             self.settings.language.code(),
             self.tray_icon_px,
             self.cold_start_ms,
@@ -1046,8 +1136,14 @@ impl AppController {
             tel.last_reason,
             if self.tizen_cfg.is_configured() { &self.tizen_cfg.ip } else { "NotConfigured" },
             tel.last_tizen_cmd,
-            self.hotkey_label,
-            if self.hotkey_ok { "OK" } else { "Failed" },
+            self.current_hotkey_label(),
+            if !self.active_hotkey.is_enabled() {
+                "Disabled"
+            } else if self.hotkey_ok {
+                "OK"
+            } else {
+                "Conflict"
+            },
             audio_s,
             mouse_lock::is_locked(),
             self.rescuer.count(),
@@ -1119,6 +1215,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let disps = get_active_displays();
                     identify::show_display_badges(&disps, 2500);
                 }
+                IPC_HOTKEY => app.open_or_focus_hotkey_dlg(),
                 IPC_TEST_IDLE_6S => {
                     app.shared
                         .test_idle_override_sec
@@ -1190,6 +1287,39 @@ unsafe extern "system" fn main_wnd_proc(
             app.wizard_hwnd = null_mut();
             0
         }
+        WM_APP_HOTKEY_SAVED => {
+            let spec = HotkeySpec::unpack(wparam);
+            app.settings.hotkey_mods = spec.mods;
+            app.settings.hotkey_vk = spec.vk;
+            app.settings.save();
+            app.active_hotkey = spec;
+            app.hotkey_ok = true;
+            if !app.wizard_hwnd.is_null() && IsWindow(app.wizard_hwnd) != 0 {
+                let btn = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                    app.wizard_hwnd,
+                    2408,
+                );
+                if !btn.is_null() {
+                    let s = tr(app.settings.language);
+                    let lbl = format!("{} ({})", s.menu_hotkey_cfg, app.current_hotkey_label());
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                        btn,
+                        to_wide(&lbl).as_ptr(),
+                    );
+                }
+            }
+            app.add_or_update_tray(false);
+            app.write_state_snapshot();
+            0
+        }
+        WM_APP_HOTKEY_CLOSED => {
+            app.hotkey_dlg_hwnd = null_mut();
+            // Re-register active hotkey cleanly (e.g. if user cancelled without saving)
+            app.register_configured_hotkey();
+            app.add_or_update_tray(false);
+            app.write_state_snapshot();
+            0
+        }
         WM_ENDSESSION => {
             app.restore_all(true);
             0
@@ -1199,6 +1329,9 @@ unsafe extern "system" fn main_wnd_proc(
             SetEvent(app.shutdown_event);
             if !app.wizard_hwnd.is_null() && IsWindow(app.wizard_hwnd) != 0 {
                 DestroyWindow(app.wizard_hwnd);
+            }
+            if !app.hotkey_dlg_hwnd.is_null() && IsWindow(app.hotkey_dlg_hwnd) != 0 {
+                DestroyWindow(app.hotkey_dlg_hwnd);
             }
             UnregisterHotKey(hwnd, HOTKEY_ID);
             app.restore_all(true);
@@ -1502,6 +1635,7 @@ fn spawn_ipc_worker(hwnd_raw: isize, shutdown_event_raw: isize) {
                 ("Local\\OLEDAudioGuard_DisplayOn", IPC_DISPLAY_ON),
                 ("Local\\OLEDAudioGuard_Wizard", IPC_WIZARD),
                 ("Local\\OLEDAudioGuard_Identify", IPC_IDENTIFY),
+                ("Local\\OLEDAudioGuard_Hotkey", IPC_HOTKEY),
                 ("Local\\OLEDAudioGuard_TestIdle6s", IPC_TEST_IDLE_6S),
                 ("Local\\OLEDAudioGuard_RefreshState", IPC_REFRESH_STATE),
                 ("Local\\OLEDAudioGuard_Quit", IPC_QUIT),
@@ -1569,21 +1703,6 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
         let taskbar_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
         let shutdown_event = CreateEventW(null(), 1, 0, null());
 
-        let mut hotkey_label = "Ctrl + Alt + G";
-        let mut hotkey_ok =
-            RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_G as u32) != 0;
-        if !hotkey_ok {
-            hotkey_ok = RegisterHotKey(
-                hwnd,
-                HOTKEY_ID,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                VK_F12 as u32,
-            ) != 0;
-            if hotkey_ok {
-                hotkey_label = "Ctrl + Alt + F12";
-            }
-        }
-
         let settings = AppSettings::load();
         let tizen_cfg = TizenConfig::load();
         let need_first_run_wizard =
@@ -1610,10 +1729,12 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
         let (tizen_tx, tizen_rx) = mpsc::channel::<TizenJob>();
         let tray_px = icon::tray_icon_pixel_size(current_taskbar_dpi());
         let cold_start_ms = start_instant.elapsed().as_millis() as u64;
+        let init_hk = settings.hotkey_spec();
 
         let mut controller = Box::new(AppController {
             hwnd,
             wizard_hwnd: null_mut(),
+            hotkey_dlg_hwnd: null_mut(),
             taskbar_created_msg: taskbar_msg,
             settings,
             tizen_cfg,
@@ -1622,8 +1743,8 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
             saved_refresh_rate: 0,
             sleep_source: SleepSource::None,
             used_tizen: false,
-            hotkey_ok,
-            hotkey_label,
+            hotkey_ok: false,
+            active_hotkey: init_hk,
             tray_icon_px: tray_px,
             icon_on: icon::create_hicon(tray_px, false),
             icon_sleep: icon::create_hicon(tray_px, true),
@@ -1635,6 +1756,7 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
             cold_start_ms,
         });
 
+        controller.register_configured_hotkey();
         controller.refresh_displays();
         spawn_tizen_worker(tizen_rx, hwnd as isize, Arc::clone(&shared));
         spawn_monitor_worker(hwnd as isize, Arc::clone(&shared), tizen_tx);

@@ -5,6 +5,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 
+use crate::hotkey::{DEFAULT_HOTKEY_MODS, DEFAULT_HOTKEY_VK, HotkeySpec};
 use crate::i18n::Lang;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -25,6 +26,8 @@ pub struct AppSettings {
     pub auto_idle_minutes: u32,
     pub independent_oled_idle: bool,
     pub auto_wake_on_activity: bool,
+    pub hotkey_mods: u32,
+    pub hotkey_vk: u32,
 }
 
 impl Default for AppSettings {
@@ -41,6 +44,17 @@ impl Default for AppSettings {
             auto_idle_minutes: 15,
             independent_oled_idle: true,
             auto_wake_on_activity: true,
+            hotkey_mods: DEFAULT_HOTKEY_MODS,
+            hotkey_vk: DEFAULT_HOTKEY_VK,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn hotkey_spec(&self) -> HotkeySpec {
+        HotkeySpec {
+            mods: self.hotkey_mods,
+            vk: self.hotkey_vk,
         }
     }
 }
@@ -188,6 +202,18 @@ impl AppSettings {
                             }
                         }
                     }
+                    "HotkeyModifiers" => {
+                        if let Ok(m) = v.parse::<u32>() {
+                            s.hotkey_mods = m & 0x0F;
+                        }
+                    }
+                    "HotkeyVk" => {
+                        if let Ok(vk) = v.parse::<u32>() {
+                            if vk <= 0xFE {
+                                s.hotkey_vk = vk;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -197,7 +223,7 @@ impl AppSettings {
 
     pub fn serialize(&self) -> String {
         format!(
-            "Language={}\r\nTargetDisplayId={}\r\nSafeDisplayId={}\r\nSetupCompleted={}\r\nUseTizenPictureOff={}\r\nLockCursor={}\r\nRescueWindows={}\r\nEco60Hz={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\n",
+            "Language={}\r\nTargetDisplayId={}\r\nSafeDisplayId={}\r\nSetupCompleted={}\r\nUseTizenPictureOff={}\r\nLockCursor={}\r\nRescueWindows={}\r\nEco60Hz={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nHotkeyModifiers={}\r\nHotkeyVk={}\r\n",
             self.language.code(),
             self.target_display_id,
             self.safe_display_id,
@@ -209,6 +235,8 @@ impl AppSettings {
             self.auto_idle_minutes,
             if self.independent_oled_idle { 1 } else { 0 },
             if self.auto_wake_on_activity { 1 } else { 0 },
+            self.hotkey_mods,
+            self.hotkey_vk,
         )
     }
 
@@ -351,6 +379,8 @@ mod tests {
             auto_idle_minutes: 20,
             independent_oled_idle: false,
             auto_wake_on_activity: true,
+            hotkey_mods: 6, // Ctrl + Shift
+            hotkey_vk: 0x4F, // 'O'
         };
         let parsed = AppSettings::parse(&s.serialize());
         assert_eq!(parsed.language, Lang::En);
@@ -364,6 +394,8 @@ mod tests {
         assert_eq!(parsed.auto_idle_minutes, 20);
         assert!(!parsed.independent_oled_idle);
         assert!(parsed.auto_wake_on_activity);
+        assert_eq!(parsed.hotkey_mods, 6);
+        assert_eq!(parsed.hotkey_vk, 0x4F);
     }
 
     #[test]

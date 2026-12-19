@@ -5,6 +5,7 @@ mod blackout;
 mod config;
 mod discovery;
 mod display;
+mod hotkey;
 mod i18n;
 mod icon;
 mod identify;
@@ -55,6 +56,7 @@ fn main() {
         "--audio-only" => Some("Local\\OLEDAudioGuard_AudioOnly"),
         "--display-on" => Some("Local\\OLEDAudioGuard_DisplayOn"),
         "--wizard" => Some("Local\\OLEDAudioGuard_Wizard"),
+        "--hotkey" => Some("Local\\OLEDAudioGuard_Hotkey"),
         "--identify" => Some("Local\\OLEDAudioGuard_Identify"),
         "--test-idle-6s" => Some("Local\\OLEDAudioGuard_TestIdle6s"),
         "--refresh-state" => Some("Local\\OLEDAudioGuard_RefreshState"),
@@ -70,6 +72,7 @@ fn main() {
             || arg == "--display-on"
             || arg == "--refresh-state"
             || arg == "--identify"
+            || arg == "--hotkey"
         {
             return;
         }

@@ -1,8 +1,8 @@
 1 ICON "assets/app.ico"
 
 1 VERSIONINFO
-FILEVERSION     5,1,0,0
-PRODUCTVERSION  5,1,0,0
+FILEVERSION     5,2,0,0
+PRODUCTVERSION  5,2,0,0
 FILEOS          0x40004L
 FILETYPE        0x1L
 BEGIN
@@ -12,11 +12,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "OLED Audio Guard"
       VALUE "FileDescription",  "OLED Audio Guard - Multi-Monitor Audio-Only & Smart OLED Protection"
-      VALUE "FileVersion",      "5.1.0.0"
+      VALUE "FileVersion",      "5.2.0.0"
       VALUE "InternalName",     "OLEDAudioGuard"
       VALUE "OriginalFilename", "OLEDAudioGuard.exe"
       VALUE "ProductName",      "OLED Audio Guard"
-      VALUE "ProductVersion",   "5.1.0.0"
+      VALUE "ProductVersion",   "5.2.0.0"
     END
   END
   BLOCK "VarFileInfo"
