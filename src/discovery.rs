@@ -10,7 +10,23 @@ use windows_sys::Win32::System::Com::{
 };
 
 use crate::config::to_wide;
-use crate::tizen::{probe_device, TizenDeviceInfo};
+use crate::tizen::probe_device;
+use crate::webos;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartDeviceKind {
+    Tizen,
+    WebOs,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredDevice {
+    pub kind: SmartDeviceKind,
+    pub ip: String,
+    pub name: String,
+    pub model: String,
+    pub power_state: String,
+}
 
 #[link(name = "oleaut32")]
 extern "system" {
@@ -298,12 +314,31 @@ fn collect_upnp_rootdevice_ips(out_ips: &mut BTreeSet<String>) {
     }
 }
 
-fn probe_candidates_parallel(ips: BTreeSet<String>, timeout_ms: i32) -> Vec<TizenDeviceInfo> {
+fn probe_one(ip: &str, timeout_ms: i32) -> Option<DiscoveredDevice> {
+    if let Some(d) = probe_device(ip, timeout_ms) {
+        return Some(DiscoveredDevice {
+            kind: SmartDeviceKind::Tizen,
+            ip: d.ip,
+            name: d.name,
+            model: d.model,
+            power_state: d.power_state,
+        });
+    }
+    webos::probe_device(ip, timeout_ms).map(|_| DiscoveredDevice {
+        kind: SmartDeviceKind::WebOs,
+        ip: ip.to_string(),
+        name: "LG webOS".to_string(),
+        model: String::new(),
+        power_state: "webOS".to_string(),
+    })
+}
+
+fn probe_candidates_parallel(ips: BTreeSet<String>, timeout_ms: i32) -> Vec<DiscoveredDevice> {
     // Cap concurrent probe threads to keep resource usage tiny on large subnets
     let list: Vec<String> = ips.into_iter().take(48).collect();
     let handles: Vec<_> = list
         .into_iter()
-        .map(|ip| thread::spawn(move || probe_device(&ip, timeout_ms)))
+        .map(|ip| thread::spawn(move || probe_one(&ip, timeout_ms)))
         .collect();
 
     let mut found = Vec::new();
@@ -316,13 +351,13 @@ fn probe_candidates_parallel(ips: BTreeSet<String>, timeout_ms: i32) -> Vec<Tize
     found
 }
 
-/// Two-tier LAN discovery:
-/// 1. Sub-second native Windows ARP neighbor table + parallel `:8001/api/v2/` probe (~0.5â€“0.8s).
+/// Two-tier LAN discovery for both Samsung Tizen (`:8001/api/v2/`) and LG webOS SSAP (`:3001` TLS / `:3000` WS):
+/// 1. Sub-second native Windows ARP neighbor table + parallel Tizen & webOS probe (~0.5–0.8s).
 /// 2. If `include_upnp_always` is true or fast pass finds 0 devices, runs Windows Native UPnP COM (`upnp:rootdevice`).
-pub fn discover_tizen_devices(
+pub fn discover_smart_displays(
     extra_hint_ip: Option<&str>,
     include_upnp_always: bool,
-) -> Vec<TizenDeviceInfo> {
+) -> Vec<DiscoveredDevice> {
     let mut fast_ips = BTreeSet::new();
     if let Some(ip) = extra_hint_ip {
         let trimmed = ip.trim();

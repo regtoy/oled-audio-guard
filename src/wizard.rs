@@ -28,13 +28,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_GROUP, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::config::{is_startup_enabled, set_startup_enabled, to_wide, AppSettings, TizenConfig};
-use crate::discovery;
+use crate::config::{
+    is_startup_enabled, set_startup_enabled, to_wide, AppSettings, PanelMethod, TizenConfig,
+    WebOsConfig,
+};
+use crate::discovery::{self, DiscoveredDevice, SmartDeviceKind};
 use crate::display::{get_active_displays, DisplayInfo};
 use crate::i18n::{tr, Lang};
 use crate::icon;
 use crate::identify;
-use crate::tizen::{self, PairError, TizenDeviceInfo};
+use crate::tizen::{self, PairError};
+use crate::webos;
 
 const WM_WIZ_SCAN_DONE: u32 = WM_APP + 101;
 const WM_WIZ_PAIR_DONE: u32 = WM_APP + 102;
@@ -53,6 +57,7 @@ const ID_CMB_SAFE: usize = 2203;
 const ID_BTN_SCAN: usize = 2204;
 const ID_LIST_TIZEN: usize = 2205;
 const ID_EDIT_IP: usize = 2206;
+const ID_CMB_PROTO: usize = 2207;
 
 const ID_BTN_PAIR: usize = 2301;
 const ID_BTN_TEST: usize = 2302;
@@ -75,15 +80,36 @@ const CBN_SELCHANGE: usize = 1;
 
 const IDLE_OPTIONS: [u32; 6] = [0, 5, 10, 15, 20, 30];
 
+fn method_to_idx(m: PanelMethod) -> usize {
+    match m {
+        PanelMethod::Tizen => 0,
+        PanelMethod::WebOs => 1,
+        PanelMethod::Blackout => 2,
+    }
+}
+
+fn idx_to_method(i: isize) -> PanelMethod {
+    match i {
+        0 => PanelMethod::Tizen,
+        1 => PanelMethod::WebOs,
+        _ => PanelMethod::Blackout,
+    }
+}
+
 #[inline]
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
+enum PairedCfg {
+    Tizen(TizenConfig),
+    WebOs(WebOsConfig),
+}
+
 #[derive(Default)]
 struct AsyncResults {
-    discovered: Vec<TizenDeviceInfo>,
-    pair_result: Option<Result<TizenConfig, PairError>>,
+    discovered: Vec<DiscoveredDevice>,
+    pair_result: Option<Result<PairedCfg, PairError>>,
     test_result: Option<Result<(), String>>,
 }
 
@@ -97,11 +123,13 @@ struct WizardState {
 
     settings: AppSettings,
     tizen_cfg: TizenConfig,
+    webos_cfg: WebOsConfig,
+    proto: SmartDeviceKind,
     displays: Vec<DisplayInfo>,
     selected_target_idx: usize,
     /// Indices into `self.displays` corresponding to items 1..N of `s2_cmb_safe` (item 0 = Auto).
     safe_combo_indices: Vec<usize>,
-    discovered: Vec<TizenDeviceInfo>,
+    discovered: Vec<DiscoveredDevice>,
     scan_ran_once: bool,
     scanning: bool,
     pairing: bool,
@@ -144,6 +172,7 @@ struct WizardState {
     s2_status_lbl: HWND,
     s2_ip_lbl: HWND,
     s2_edit_ip: HWND,
+    s2_cmb_proto: HWND,
 
     // Step 3
     s3_dev_lbl: HWND,
@@ -233,6 +262,28 @@ impl WizardState {
         }
     }
 
+    fn paired_for_ip(&self, ip: &str) -> bool {
+        if ip.is_empty() {
+            return false;
+        }
+        match self.proto {
+            SmartDeviceKind::Tizen => self.tizen_cfg.is_configured() && self.tizen_cfg.ip == ip,
+            SmartDeviceKind::WebOs => self.webos_cfg.is_configured() && self.webos_cfg.ip == ip,
+        }
+    }
+
+    fn set_proto(&mut self, k: SmartDeviceKind) {
+        self.proto = k;
+        unsafe {
+            SendMessageW(
+                self.s2_cmb_proto,
+                CB_SETCURSEL,
+                if k == SmartDeviceKind::Tizen { 0 } else { 1 },
+                0,
+            );
+        }
+    }
+
     fn populate_display_combos(&mut self) {
         let lang = self.settings.language;
         let s = tr(lang);
@@ -319,6 +370,23 @@ impl WizardState {
             if self.scanning { s.wiz_s2_scanning } else { s.wiz_s2_scan },
         );
         Self::set_text(self.s2_ip_lbl, s.wiz_s2_manual_ip);
+        unsafe {
+            SendMessageW(self.s2_cmb_proto, CB_RESETCONTENT, 0, 0);
+            for name in ["Samsung Tizen", "LG webOS (Beta)"] {
+                SendMessageW(
+                    self.s2_cmb_proto,
+                    CB_ADDSTRING,
+                    0,
+                    to_wide(name).as_ptr() as LPARAM,
+                );
+            }
+            SendMessageW(
+                self.s2_cmb_proto,
+                CB_SETCURSEL,
+                if self.proto == SmartDeviceKind::Tizen { 0 } else { 1 },
+                0,
+            );
+        }
         if !self.scanning {
             if !self.scan_ran_once {
                 Self::set_text(self.s2_status_lbl, s.wiz_s2_hint);
@@ -370,12 +438,18 @@ impl WizardState {
                 self.s4_cmb_method,
                 CB_ADDSTRING,
                 0,
+                to_wide(s.menu_method_webos).as_ptr() as LPARAM,
+            );
+            SendMessageW(
+                self.s4_cmb_method,
+                CB_ADDSTRING,
+                0,
                 to_wide(s.menu_method_blackout).as_ptr() as LPARAM,
             );
             SendMessageW(
                 self.s4_cmb_method,
                 CB_SETCURSEL,
-                if self.settings.use_tizen_picture_off { 0 } else { 1 },
+                method_to_idx(self.settings.panel_method),
                 0,
             );
 
@@ -407,7 +481,10 @@ impl WizardState {
         let ip = Self::get_text(self.s2_edit_ip).trim().to_string();
         let dev_desc = if ip.is_empty() {
             "—".to_string()
-        } else if !self.tizen_cfg.model_name.is_empty() && self.tizen_cfg.ip == ip {
+        } else if self.proto == SmartDeviceKind::Tizen
+            && !self.tizen_cfg.model_name.is_empty()
+            && self.tizen_cfg.ip == ip
+        {
             format!("{}  ({})", self.tizen_cfg.model_name, ip)
         } else if let Some(d) = self.discovered.iter().find(|d| d.ip == ip) {
             format!("{} — {}  ({})", d.name, d.model, d.ip)
@@ -416,8 +493,7 @@ impl WizardState {
         };
         Self::set_text(self.s3_dev_val, &dev_desc);
 
-        let is_paired_for_ip =
-            !ip.is_empty() && self.tizen_cfg.is_configured() && self.tizen_cfg.ip == ip;
+        let is_paired_for_ip = self.paired_for_ip(&ip);
         if ip.is_empty() {
             Self::set_text(self.s3_status_val, s.wiz_s3_status_no_ip);
         } else if is_paired_for_ip {
@@ -447,6 +523,7 @@ impl WizardState {
             self.s2_status_lbl,
             self.s2_ip_lbl,
             self.s2_edit_ip,
+            self.s2_cmb_proto,
         ];
         let step3 = [
             self.s3_dev_lbl,
@@ -500,16 +577,19 @@ impl WizardState {
         }
         if self.step == 3 {
             let ip = Self::get_text(self.s2_edit_ip).trim().to_string();
-            let paired = !self.skip_tizen
-                && !ip.is_empty()
-                && self.tizen_cfg.is_configured()
-                && self.tizen_cfg.ip == ip;
-            self.settings.use_tizen_picture_off = paired;
+            let paired = !self.skip_tizen && self.paired_for_ip(&ip);
+            self.settings.panel_method = if !paired {
+                PanelMethod::Blackout
+            } else if self.proto == SmartDeviceKind::WebOs {
+                PanelMethod::WebOs
+            } else {
+                PanelMethod::Tizen
+            };
             unsafe {
                 SendMessageW(
                     self.s4_cmb_method,
                     CB_SETCURSEL,
-                    if self.settings.use_tizen_picture_off { 0 } else { 1 },
+                    method_to_idx(self.settings.panel_method),
                     0,
                 );
             }
@@ -547,7 +627,7 @@ impl WizardState {
         thread::Builder::new()
             .name("wiz-scan".to_string())
             .spawn(move || {
-                let found = discovery::discover_tizen_devices(hint_ip.as_deref(), deep_upnp);
+                let found = discovery::discover_smart_displays(hint_ip.as_deref(), deep_upnp);
                 if let Ok(mut lock) = async_res.lock() {
                     lock.discovered = found;
                 }
@@ -571,10 +651,14 @@ impl WizardState {
         unsafe {
             SendMessageW(self.s2_list_tizen, LB_RESETCONTENT, 0, 0);
             for dev in &self.discovered {
+                let tag = if dev.kind == SmartDeviceKind::WebOs { "LG" } else { "Samsung" };
                 let row = if dev.name.eq_ignore_ascii_case(&dev.model) || dev.model.is_empty() {
-                    format!("{}  —  {}  [{}]", dev.name, dev.ip, dev.power_state)
+                    format!("[{}] {}  —  {}  [{}]", tag, dev.name, dev.ip, dev.power_state)
                 } else {
-                    format!("{} ({})  —  {}  [{}]", dev.name, dev.model, dev.ip, dev.power_state)
+                    format!(
+                        "[{}] {} ({})  —  {}  [{}]",
+                        tag, dev.name, dev.model, dev.ip, dev.power_state
+                    )
                 };
                 SendMessageW(
                     self.s2_list_tizen,
@@ -603,6 +687,11 @@ impl WizardState {
             }
             if cur_ip.is_empty() {
                 Self::set_text(self.s2_edit_ip, &self.discovered[sel_idx].ip);
+                let k = self.discovered[sel_idx].kind;
+                self.set_proto(k);
+            } else if let Some(d) = self.discovered.iter().find(|d| d.ip == cur_ip) {
+                let k = d.kind;
+                self.set_proto(k);
             }
         }
         self.update_step3_status();
@@ -629,14 +718,27 @@ impl WizardState {
         let cancel = Arc::clone(&self.cancel_flag);
         let hwnd_raw = self.hwnd as isize;
         let app_name = self.tizen_cfg.app_name.clone();
+        let proto = self.proto;
 
         thread::Builder::new()
             .name("wiz-pair".to_string())
             .spawn(move || {
-                let res = tizen::pair_device(&ip, &app_name, &cancel);
-                if let Ok(ref cfg) = res {
-                    cfg.save();
-                }
+                let res = match proto {
+                    SmartDeviceKind::Tizen => tizen::pair_device(&ip, &app_name, &cancel).and_then(|c| {
+                        if c.save() {
+                            Ok(PairedCfg::Tizen(c))
+                        } else {
+                            Err(PairError::ConnectionFailed)
+                        }
+                    }),
+                    SmartDeviceKind::WebOs => webos::pair_device(&ip, &cancel).and_then(|c| {
+                        if c.save() {
+                            Ok(PairedCfg::WebOs(c))
+                        } else {
+                            Err(PairError::ConnectionFailed)
+                        }
+                    }),
+                };
                 if let Ok(mut lock) = async_res.lock() {
                     lock.pair_result = Some(res);
                 }
@@ -660,8 +762,11 @@ impl WizardState {
             .and_then(|mut l| l.pair_result.take());
 
         match res {
-            Some(Ok(cfg)) => {
-                self.tizen_cfg = cfg;
+            Some(Ok(paired)) => {
+                match paired {
+                    PairedCfg::Tizen(c) => self.tizen_cfg = c,
+                    PairedCfg::WebOs(c) => self.webos_cfg = c,
+                }
                 self.skip_tizen = false;
                 Self::set_check(self.s3_chk_skip, false);
                 Self::set_text(self.s3_feedback_lbl, s.wiz_s3_pair_ok);
@@ -683,7 +788,8 @@ impl WizardState {
     }
 
     fn start_panel_test(&mut self) {
-        if self.pairing || self.testing || !self.tizen_cfg.is_configured() {
+        let ip_now = Self::get_text(self.s2_edit_ip).trim().to_string();
+        if self.pairing || self.testing || !self.paired_for_ip(&ip_now) {
             return;
         }
         self.testing = true;
@@ -695,23 +801,35 @@ impl WizardState {
         Self::set_enabled(self.btn_next, false);
 
         let cfg = self.tizen_cfg.clone();
+        let wcfg = self.webos_cfg.clone();
+        let proto = self.proto;
         let async_res = Arc::clone(&self.async_res);
         let hwnd_raw = self.hwnd as isize;
 
         thread::Builder::new()
             .name("wiz-test".to_string())
             .spawn(move || {
-                let res = match tizen::send_key(&cfg, "KEY_PICTURE_OFF") {
-                    Ok(_) => {
-                        thread::sleep(Duration::from_millis(2000));
-                        let _ = tizen::send_key(&cfg, "KEY_EXIT");
-                        thread::sleep(Duration::from_millis(350));
-                        if tizen::get_power_state(&cfg).as_deref() == Some("pictureoff") {
-                            let _ = tizen::send_key(&cfg, "KEY_RETURN");
+                let res = if proto == SmartDeviceKind::WebOs {
+                    match webos::turn_off_screen(&wcfg) {
+                        Ok(_) => {
+                            thread::sleep(Duration::from_millis(2000));
+                            webos::turn_on_screen(&wcfg).map(|_| ())
                         }
-                        Ok(())
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
+                } else {
+                    match tizen::send_key(&cfg, "KEY_PICTURE_OFF") {
+                        Ok(_) => {
+                            thread::sleep(Duration::from_millis(2000));
+                            let _ = tizen::send_key(&cfg, "KEY_EXIT");
+                            thread::sleep(Duration::from_millis(350));
+                            if tizen::get_power_state(&cfg).as_deref() == Some("pictureoff") {
+                                let _ = tizen::send_key(&cfg, "KEY_RETURN");
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
                 };
                 if let Ok(mut lock) = async_res.lock() {
                     lock.test_result = Some(res);
@@ -759,7 +877,7 @@ impl WizardState {
             }
 
             let method_idx = SendMessageW(self.s4_cmb_method, CB_GETCURSEL, 0, 0) as isize;
-            self.settings.use_tizen_picture_off = method_idx == 0;
+            self.settings.panel_method = idx_to_method(method_idx);
 
             let idle_idx = SendMessageW(self.s4_cmb_idle, CB_GETCURSEL, 0, 0) as isize;
             if idle_idx >= 0 && (idle_idx as usize) < IDLE_OPTIONS.len() {
@@ -1034,11 +1152,22 @@ unsafe extern "system" fn wizard_wnd_proc(
                     let sel = SendMessageW(wiz.s2_list_tizen, LB_GETCURSEL, 0, 0) as isize;
                     if sel >= 0 && (sel as usize) < wiz.discovered.len() {
                         let ip = wiz.discovered[sel as usize].ip.clone();
+                        let kind = wiz.discovered[sel as usize].kind;
                         WizardState::set_text(wiz.s2_edit_ip, &ip);
+                        wiz.set_proto(kind);
                         wiz.update_step3_status();
                     }
                 }
                 ID_EDIT_IP if code == EN_CHANGE => {
+                    wiz.update_step3_status();
+                }
+                ID_CMB_PROTO if code == CBN_SELCHANGE => {
+                    let sel = SendMessageW(wiz.s2_cmb_proto, CB_GETCURSEL, 0, 0);
+                    wiz.proto = if sel == 1 {
+                        SmartDeviceKind::WebOs
+                    } else {
+                        SmartDeviceKind::Tizen
+                    };
                     wiz.update_step3_status();
                 }
                 ID_BTN_PAIR => {
@@ -1052,8 +1181,8 @@ unsafe extern "system" fn wizard_wnd_proc(
                     wiz.update_step3_status();
                 }
                 ID_CMB_METHOD if code == CBN_SELCHANGE => {
-                    let sel = SendMessageW(wiz.s4_cmb_method, CB_GETCURSEL, 0, 0);
-                    wiz.settings.use_tizen_picture_off = sel == 0;
+                    let sel = SendMessageW(wiz.s4_cmb_method, CB_GETCURSEL, 0, 0) as isize;
+                    wiz.settings.panel_method = idx_to_method(sel);
                 }
                 ID_CMB_IDLE if code == CBN_SELCHANGE => {
                     let sel = SendMessageW(wiz.s4_cmb_idle, CB_GETCURSEL, 0, 0) as usize;
@@ -1119,6 +1248,7 @@ pub fn open_wizard(
     parent_hwnd: HWND,
     settings: AppSettings,
     tizen_cfg: TizenConfig,
+    webos_cfg: WebOsConfig,
     on_applied_msg: u32,
     on_closed_msg: u32,
 ) -> HWND {
@@ -1256,13 +1386,28 @@ pub fn open_wizard(
             hwnd, "STATIC", "", 0, 0,
             sc(28), sc(354), sc(524), sc(22), 0, font_sub,
         );
+        let init_proto = if settings.panel_method == PanelMethod::WebOs && webos_cfg.is_configured()
+        {
+            SmartDeviceKind::WebOs
+        } else {
+            SmartDeviceKind::Tizen
+        };
+        let init_ip = if init_proto == SmartDeviceKind::WebOs {
+            webos_cfg.ip.clone()
+        } else {
+            tizen_cfg.ip.clone()
+        };
         let s2_ip_lbl = create_ctl(
             hwnd, "STATIC", "", 0, 0,
-            sc(28), sc(388), sc(160), sc(22), 0, font_bold,
+            sc(28), sc(388), sc(70), sc(22), 0, font_bold,
         );
         let s2_edit_ip = create_ctl(
-            hwnd, "EDIT", &tizen_cfg.ip, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32, 0,
-            sc(196), sc(384), sc(220), sc(26), ID_EDIT_IP, font_body,
+            hwnd, "EDIT", &init_ip, WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32, 0,
+            sc(100), sc(384), sc(160), sc(26), ID_EDIT_IP, font_body,
+        );
+        let s2_cmb_proto = create_ctl(
+            hwnd, "COMBOBOX", "", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32, 0,
+            sc(272), sc(384), sc(190), sc(120), ID_CMB_PROTO, font_body,
         );
 
         // Step 3
@@ -1375,6 +1520,8 @@ pub fn open_wizard(
             step: 0,
             settings,
             tizen_cfg,
+            webos_cfg,
+            proto: init_proto,
             displays,
             selected_target_idx,
             safe_combo_indices: Vec::new(),
@@ -1414,6 +1561,7 @@ pub fn open_wizard(
             s2_status_lbl,
             s2_ip_lbl,
             s2_edit_ip,
+            s2_cmb_proto,
             s3_dev_lbl,
             s3_dev_val,
             s3_status_val,

@@ -109,7 +109,7 @@ struct Strs {
 }
 
 const TR: Strs = Strs {
-    win_title: "OLED Audio Guard v5.2 — Kurulum",
+    win_title: "OLED Audio Guard v5.3 beta — Kurulum",
     header_sub: "Çoklu Ekran Sadece Ses Modu ve Akıllı OLED Koruma",
     install_to: "Kurulum Klasörü",
     lang_lbl: "Kurulum Dili",
@@ -126,7 +126,7 @@ const TR: Strs = Strs {
 };
 
 const EN: Strs = Strs {
-    win_title: "OLED Audio Guard v5.2 — Setup",
+    win_title: "OLED Audio Guard v5.3 beta — Setup",
     header_sub: "Multi-Monitor Audio-Only & Smart OLED Protection",
     install_to: "Install Location",
     lang_lbl: "Language",
@@ -358,7 +358,7 @@ fn write_uninstall_entry(dir: &Path, exe: &Path, uninst_exe: &Path) {
         ) == 0
         {
             reg_set_sz(hkey, "DisplayName", "OLED Audio Guard");
-            reg_set_sz(hkey, "DisplayVersion", "5.2.0");
+            reg_set_sz(hkey, "DisplayVersion", "5.3.0-beta.1");
             reg_set_sz(hkey, "Publisher", "OLED Audio Guard");
             reg_set_sz(hkey, "InstallLocation", &dir.to_string_lossy());
             reg_set_sz(hkey, "DisplayIcon", &format!("{},0", exe.to_string_lossy()));
@@ -613,7 +613,7 @@ impl SetupState {
             SetBkMode(hdc, TRANSPARENT as i32);
             let old = SelectObject(hdc, self.font_title as HGDIOBJ);
             SetTextColor(hdc, rgb(15, 23, 42));
-            let t = to_wide("OLED Audio Guard v5.2");
+            let t = to_wide("OLED Audio Guard v5.3 beta");
             TextOutW(hdc, self.sc(76), self.sc(17), t.as_ptr(), (t.len() - 1) as i32);
 
             SelectObject(hdc, self.font_sub as HGDIOBJ);
