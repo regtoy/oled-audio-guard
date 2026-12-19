@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+/installer/target/
+
+# Packaged release artifacts
+/dist/
+
+# OS & editor files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

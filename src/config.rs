@@ -1,0 +1,386 @@
+﻿use std::fs;
+use std::path::PathBuf;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+
+use crate::i18n::Lang;
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APP_VALUE_NAME: &str = "OLEDAudioGuard";
+const LEGACY_VALUES: [&str; 2] = ["SamsungOLEDAudioGuard", "G80SDAudioMode"];
+
+#[derive(Debug, Clone)]
+pub struct AppSettings {
+    pub language: Lang,
+    pub target_display_id: String,
+    /// Empty string means Auto (Primary monitor if distinct from target, else largest other display).
+    pub safe_display_id: String,
+    pub setup_completed: bool,
+    pub use_tizen_picture_off: bool,
+    pub lock_cursor: bool,
+    pub rescue_windows: bool,
+    pub eco_60hz: bool,
+    pub auto_idle_minutes: u32,
+    pub independent_oled_idle: bool,
+    pub auto_wake_on_activity: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            language: Lang::detect_system(),
+            target_display_id: String::new(),
+            safe_display_id: String::new(),
+            setup_completed: false,
+            use_tizen_picture_off: true,
+            lock_cursor: true,
+            rescue_windows: true,
+            eco_60hz: false,
+            auto_idle_minutes: 15,
+            independent_oled_idle: true,
+            auto_wake_on_activity: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TizenConfig {
+    pub ip: String,
+    pub token: String,
+    pub app_name: String,
+    pub device_name: String,
+    pub model_name: String,
+}
+
+impl Default for TizenConfig {
+    fn default() -> Self {
+        Self {
+            ip: String::new(),
+            token: String::new(),
+            app_name: "OLED Audio Guard".to_string(),
+            device_name: String::new(),
+            model_name: String::new(),
+        }
+    }
+}
+
+impl TizenConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.ip.is_empty() && !self.token.is_empty()
+    }
+
+    pub fn load() -> Self {
+        migrate_legacy_appdata_if_needed();
+        let path = app_data_dir().join("tizen.json");
+        let Ok(txt) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let ip = extract_json_str(&txt, "ip");
+        let token = extract_json_str(&txt, "token");
+        let app = extract_json_str(&txt, "appName");
+        let device_name = extract_json_str(&txt, "deviceName");
+        let model_name = extract_json_str(&txt, "modelName");
+        Self {
+            ip,
+            token,
+            app_name: if app.is_empty() {
+                "OLED Audio Guard".to_string()
+            } else {
+                app
+            },
+            device_name,
+            model_name,
+        }
+    }
+
+    pub fn save(&self) -> bool {
+        let dir = app_data_dir();
+        let path = dir.join("tizen.json");
+        let tmp = dir.join("tizen.json.tmp");
+        let json = format!(
+            "{{\r\n  \"ip\": \"{}\",\r\n  \"token\": \"{}\",\r\n  \"appName\": \"{}\",\r\n  \"deviceName\": \"{}\",\r\n  \"modelName\": \"{}\"\r\n}}\r\n",
+            escape_json(&self.ip),
+            escape_json(&self.token),
+            escape_json(&self.app_name),
+            escape_json(&self.device_name),
+            escape_json(&self.model_name),
+        );
+        if fs::write(&tmp, json).is_ok() {
+            fs::rename(&tmp, &path).is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn app_data_dir() -> PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(base).join("OLEDAudioGuard");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Seamless one-time migration from earlier `%APPDATA%\SamsungOLEDAudioGuard` or `G80SDAudioMode`.
+pub fn migrate_legacy_appdata_if_needed() {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
+    let new_dir = PathBuf::from(&base).join("OLEDAudioGuard");
+    let _ = fs::create_dir_all(&new_dir);
+    for legacy_name in ["SamsungOLEDAudioGuard", "G80SDAudioMode"] {
+        let old_dir = PathBuf::from(&base).join(legacy_name);
+        if !old_dir.is_dir() {
+            continue;
+        }
+        for fname in ["tizen.json", "settings.ini"] {
+            let src = old_dir.join(fname);
+            let dst = new_dir.join(fname);
+            if src.is_file() && !dst.is_file() {
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn parse(content: &str) -> Self {
+        let mut s = Self::default();
+        for line in content.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                match k {
+                    "Language" => {
+                        if let Some(l) = Lang::from_code(v) {
+                            s.language = l;
+                        }
+                    }
+                    "TargetDisplayId" => s.target_display_id = v.to_string(),
+                    "SafeDisplayId" => s.safe_display_id = v.to_string(),
+                    "SetupCompleted" => s.setup_completed = v == "1",
+                    "UseTizenPictureOff" => s.use_tizen_picture_off = v == "1",
+                    "LockCursor" => s.lock_cursor = v == "1",
+                    "RescueWindows" => s.rescue_windows = v == "1",
+                    "Eco60Hz" => s.eco_60hz = v == "1",
+                    "IndependentOledIdle" | "IndependentG8Idle" => {
+                        s.independent_oled_idle = v == "1"
+                    }
+                    "AutoWakeOnActivity" => s.auto_wake_on_activity = v == "1",
+                    "AutoIdleMinutes" => {
+                        if let Ok(m) = v.parse::<u32>() {
+                            if m <= 240 {
+                                s.auto_idle_minutes = m;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+
+    pub fn serialize(&self) -> String {
+        format!(
+            "Language={}\r\nTargetDisplayId={}\r\nSafeDisplayId={}\r\nSetupCompleted={}\r\nUseTizenPictureOff={}\r\nLockCursor={}\r\nRescueWindows={}\r\nEco60Hz={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\n",
+            self.language.code(),
+            self.target_display_id,
+            self.safe_display_id,
+            if self.setup_completed { 1 } else { 0 },
+            if self.use_tizen_picture_off { 1 } else { 0 },
+            if self.lock_cursor { 1 } else { 0 },
+            if self.rescue_windows { 1 } else { 0 },
+            if self.eco_60hz { 1 } else { 0 },
+            self.auto_idle_minutes,
+            if self.independent_oled_idle { 1 } else { 0 },
+            if self.auto_wake_on_activity { 1 } else { 0 },
+        )
+    }
+
+    pub fn load() -> Self {
+        migrate_legacy_appdata_if_needed();
+        let path = app_data_dir().join("settings.ini");
+        match fs::read_to_string(path) {
+            Ok(txt) => Self::parse(&txt),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let dir = app_data_dir();
+        let path = dir.join("settings.ini");
+        let tmp = dir.join("settings.ini.tmp");
+        if fs::write(&tmp, self.serialize()).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+pub fn extract_json_str(json: &str, key: &str) -> String {
+    let pattern = format!("\"{}\"", key);
+    let Some(start) = json.find(&pattern) else {
+        return String::new();
+    };
+    let rest = &json[start + pattern.len()..];
+    let Some(colon) = rest.find(':') else {
+        return String::new();
+    };
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return String::new();
+    }
+    let inner = &after_colon[1..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn write_state_atomic(content: &str) {
+    let dir = app_data_dir();
+    let path = dir.join("state.txt");
+    let tmp = dir.join("state.txt.tmp");
+    if fs::write(&tmp, content).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+pub fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn is_startup_enabled() -> bool {
+    unsafe {
+        let key_w = to_wide(RUN_KEY);
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let val_w = to_wide(APP_VALUE_NAME);
+        let mut typ = 0u32;
+        let mut sz = 0u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null(),
+            &mut typ,
+            std::ptr::null_mut(),
+            &mut sz,
+        );
+        RegCloseKey(hkey);
+        rc == 0 && sz > 0
+    }
+}
+
+pub fn set_startup_enabled(enable: bool) -> bool {
+    unsafe {
+        let key_w = to_wide(RUN_KEY);
+        let val_w = to_wide(APP_VALUE_NAME);
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
+            return false;
+        }
+        for leg in LEGACY_VALUES {
+            let _ = RegDeleteValueW(hkey, to_wide(leg).as_ptr());
+        }
+
+        let ok = if enable {
+            if let Ok(exe) = std::env::current_exe() {
+                let quoted = format!("\"{}\"", exe.display());
+                let data = to_wide(&quoted);
+                RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr() as *const u8,
+                    (data.len() * 2) as u32,
+                ) == 0
+            } else {
+                false
+            }
+        } else {
+            RegDeleteValueW(hkey, val_w.as_ptr()) == 0
+        };
+        RegCloseKey(hkey);
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_roundtrip_v51() {
+        let s = AppSettings {
+            language: Lang::En,
+            target_display_id: "DISPLAY_OLED_2".to_string(),
+            safe_display_id: "DISPLAY_IPS_1".to_string(),
+            setup_completed: true,
+            use_tizen_picture_off: false,
+            lock_cursor: true,
+            rescue_windows: false,
+            eco_60hz: true,
+            auto_idle_minutes: 20,
+            independent_oled_idle: false,
+            auto_wake_on_activity: true,
+        };
+        let parsed = AppSettings::parse(&s.serialize());
+        assert_eq!(parsed.language, Lang::En);
+        assert_eq!(parsed.target_display_id, "DISPLAY_OLED_2");
+        assert_eq!(parsed.safe_display_id, "DISPLAY_IPS_1");
+        assert!(parsed.setup_completed);
+        assert!(!parsed.use_tizen_picture_off);
+        assert!(parsed.lock_cursor);
+        assert!(!parsed.rescue_windows);
+        assert!(parsed.eco_60hz);
+        assert_eq!(parsed.auto_idle_minutes, 20);
+        assert!(!parsed.independent_oled_idle);
+        assert!(parsed.auto_wake_on_activity);
+    }
+
+    #[test]
+    fn test_legacy_settings_parse() {
+        let legacy = "UseTizenPictureOff=1\r\nIndependentG8Idle=0\r\nAutoIdleMinutes=10\r\n";
+        let parsed = AppSettings::parse(legacy);
+        assert!(parsed.use_tizen_picture_off);
+        assert!(!parsed.independent_oled_idle);
+        assert_eq!(parsed.auto_idle_minutes, 10);
+    }
+
+    #[test]
+    fn test_extract_json_str() {
+        let j = r#"{"ip": "192.168.1.50", "token": "12345678", "PowerState": "pictureoff"}"#;
+        assert_eq!(extract_json_str(j, "ip"), "192.168.1.50");
+        assert_eq!(extract_json_str(j, "token"), "12345678");
+        assert_eq!(extract_json_str(j, "PowerState"), "pictureoff");
+        assert_eq!(extract_json_str(j, "missing"), "");
+    }
+}
