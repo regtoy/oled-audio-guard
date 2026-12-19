@@ -351,8 +351,8 @@ fn probe_candidates_parallel(ips: BTreeSet<String>, timeout_ms: i32) -> Vec<Disc
     found
 }
 
-/// Two-tier LAN discovery:
-/// 1. Sub-second native Windows ARP neighbor table + parallel `:8001/api/v2/` probe (~0.5â€“0.8s).
+/// Two-tier LAN discovery for both Samsung Tizen (`:8001/api/v2/`) and LG webOS SSAP (`:3001` TLS / `:3000` WS):
+/// 1. Sub-second native Windows ARP neighbor table + parallel Tizen & webOS probe (~0.5–0.8s).
 /// 2. If `include_upnp_always` is true or fast pass finds 0 devices, runs Windows Native UPnP COM (`upnp:rootdevice`).
 pub fn discover_smart_displays(
     extra_hint_ip: Option<&str>,

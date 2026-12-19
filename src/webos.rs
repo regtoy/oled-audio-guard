@@ -83,6 +83,8 @@ impl WebOsSocket {
             ))?;
 
             if secure {
+                // LG webOS TVs serve a device-local self-signed certificate on LAN port 3001
+                // with no public CA chain or IP SAN; ignore cert chain/CN errors on local LAN only.
                 let sec_flags: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA
                     | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
                     | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
@@ -192,14 +194,15 @@ impl WebOsSocket {
     }
 }
 
-/// Builds the modern LG webOS SSAP `register` payload (strips legacy blacklisted `signed` block).
+/// Builds the modern LG webOS SSAP `register` payload (strips legacy blacklisted `signed` block
+/// and requests only least-privilege power/screen permissions).
 pub fn build_register_payload(client_key: Option<&str>) -> String {
     let key_field = match client_key {
         Some(k) if !k.is_empty() => format!("\"client-key\":\"{}\",", k),
         _ => String::new(),
     };
     format!(
-        "{{\"type\":\"register\",\"id\":\"register_0\",\"payload\":{{\"forcePairing\":false,\"pairingType\":\"PROMPT\",{}\"manifest\":{{\"manifestVersion\":1,\"appVersion\":\"1.1\",\"permissions\":[\"CONTROL_POWER\",\"READ_POWER_STATE\",\"CONTROL_TV_SCREEN\",\"READ_TV_INFO\",\"READ_CURRENT_CHANNEL\",\"READ_RUNNING_APPS\",\"WRITE_NOTIFICATION_TOAST\"]}}}}}}",
+        "{{\"type\":\"register\",\"id\":\"register_0\",\"payload\":{{\"forcePairing\":false,\"pairingType\":\"PROMPT\",{}\"manifest\":{{\"manifestVersion\":1,\"appVersion\":\"1.1\",\"permissions\":[\"CONTROL_POWER\",\"READ_POWER_STATE\",\"CONTROL_TV_SCREEN\"]}}}}}}",
         key_field
     )
 }
@@ -229,14 +232,18 @@ pub fn probe_device(ip: &str, timeout_ms: i32) -> Option<u16> {
     Some(port)
 }
 
-/// Interactive LG webOS pairing: sends SSAP `register` (`pairingType: "PROMPT"`), waits up to 45s for
-/// the user to click **Allow** on the LG TV screen, and returns the saved `client-key` + working port.
+/// Interactive LG webOS pairing: sends SSAP `register` (`pairingType: "PROMPT"`), waits up to ~45s
+/// (in 1.5s poll slices so cancellation is responsive) for the user to click **Allow** on the LG TV,
+/// and returns the saved `client-key` + working port.
 pub fn pair_device(ip: &str, cancel: &AtomicBool) -> Result<WebOsConfig, PairError> {
     let ip = ip.trim();
     if ip.is_empty() {
         return Err(PairError::ConnectionFailed);
     }
-    let sock = WebOsSocket::connect_auto(ip, WEBOS_PORT_TLS, 2500, 45_000)
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PairError::Cancelled);
+    }
+    let sock = WebOsSocket::connect_auto(ip, WEBOS_PORT_TLS, 2500, 1500)
         .ok_or(PairError::ConnectionFailed)?;
 
     let reg = build_register_payload(None);
@@ -244,14 +251,15 @@ pub fn pair_device(ip: &str, cancel: &AtomicBool) -> Result<WebOsConfig, PairErr
         return Err(PairError::ConnectionFailed);
     }
 
-    for _ in 0..10 {
+    // Up to 30 x 1.5s = 45s total wait while checking `cancel` promptly between slices
+    for _ in 0..30 {
         if cancel.load(Ordering::Relaxed) {
             sock.close_graceful();
             return Err(PairError::Cancelled);
         }
         let msg = match sock.recv_text() {
             Ok(m) => m,
-            Err(12002) => return Err(PairError::Timeout),
+            Err(12002) => continue, // ERROR_WINHTTP_TIMEOUT — keep waiting unless cancelled
             Err(_) => return Err(PairError::ConnectionFailed),
         };
         let typ = extract_json_str(&msg, "type");
@@ -271,11 +279,16 @@ pub fn pair_device(ip: &str, cancel: &AtomicBool) -> Result<WebOsConfig, PairErr
         if typ == "error" {
             sock.close_graceful();
             let err_str = extract_json_str(&msg, "error").to_ascii_lowercase();
-            return Err(if err_str.contains("403") || err_str.contains("reject") || err_str.contains("cancel") {
-                PairError::Denied
-            } else {
-                PairError::ConnectionFailed
-            });
+            return Err(
+                if err_str.contains("403")
+                    || err_str.contains("reject")
+                    || err_str.contains("cancel")
+                {
+                    PairError::Denied
+                } else {
+                    PairError::ConnectionFailed
+                },
+            );
         }
         // Otherwise typ == "response" (pairingType: PROMPT) -> keep waiting for user approval
     }
@@ -309,6 +322,14 @@ fn authenticate_socket(cfg: &WebOsConfig, recv_ms: i32) -> Result<WebOsSocket, S
     Err("webOS auth timeout".to_string())
 }
 
+fn is_ssap_error(resp: &str) -> bool {
+    let trimmed = resp.trim();
+    trimmed.is_empty()
+        || extract_json_str(trimmed, "type") == "error"
+        || trimmed.contains("\"returnValue\":false")
+        || trimmed.contains("\"returnValue\": false")
+}
+
 fn send_screen_power(cfg: &WebOsConfig, turn_off: bool) -> Result<String, String> {
     let sock = authenticate_socket(cfg, 3500)?;
     let (modern_uri, legacy_uri, tag) = if turn_off {
@@ -329,18 +350,23 @@ fn send_screen_power(cfg: &WebOsConfig, turn_off: bool) -> Result<String, String
     sock.send_text(&req1)
         .map_err(|rc| format!("webOS send failed ({})", rc))?;
 
-    let resp1 = sock.recv_text().unwrap_or_default();
-    let failed_modern = extract_json_str(&resp1, "type") == "error"
-        || resp1.contains("404")
-        || resp1.contains("\"returnValue\":false")
-        || resp1.contains("\"returnValue\": false");
+    let modern_ok = match sock.recv_text() {
+        Ok(resp1) if !is_ssap_error(&resp1) => true,
+        _ => false,
+    };
 
-    if failed_modern {
+    if !modern_ok {
         // Automatic fallback for webOS 4.x legacy service namespace
         let req2 = build_ssap_request("req_2", legacy_uri, Some("{\"standbyMode\":\"active\"}"));
         sock.send_text(&req2)
             .map_err(|rc| format!("webOS legacy send failed ({})", rc))?;
-        let _ = sock.recv_text();
+        let resp2 = sock
+            .recv_text()
+            .map_err(|rc| format!("webOS legacy recv failed ({})", rc))?;
+        if is_ssap_error(&resp2) {
+            sock.close_graceful();
+            return Err(format!("webOS {} rejected by TV", tag));
+        }
     }
 
     std::thread::sleep(Duration::from_millis(200));
@@ -358,22 +384,39 @@ pub fn turn_on_screen(cfg: &WebOsConfig) -> Result<String, String> {
     send_screen_power(cfg, false)
 }
 
-/// Queries LG webOS `getPowerState` and normalizes to `"on"`, `"screenoff"`, or `"standby"`.
+/// Queries LG webOS `getPowerState` (with automatic webOS 4.x legacy namespace fallback)
+/// and normalizes to `"on"`, `"screenoff"`, or `"standby"`.
 pub fn get_power_state(cfg: &WebOsConfig) -> Option<String> {
     let sock = authenticate_socket(cfg, 2000).ok()?;
-    let req = build_ssap_request(
+    let req1 = build_ssap_request(
         "ps_1",
         "ssap://com.webos.service.tvpower/power/getPowerState",
         None,
     );
-    if sock.send_text(&req).is_err() {
-        sock.close_graceful();
-        return None;
+    let mut raw_state = String::new();
+    if sock.send_text(&req1).is_ok() {
+        if let Ok(resp1) = sock.recv_text() {
+            if !is_ssap_error(&resp1) {
+                raw_state = extract_json_str(&resp1, "state").to_ascii_lowercase();
+            }
+        }
     }
-    let resp = sock.recv_text().ok()?;
+    if raw_state.is_empty() {
+        let req2 = build_ssap_request(
+            "ps_2",
+            "ssap://com.webos.service.tv.power/getPowerState",
+            None,
+        );
+        if sock.send_text(&req2).is_ok() {
+            if let Ok(resp2) = sock.recv_text() {
+                if !is_ssap_error(&resp2) {
+                    raw_state = extract_json_str(&resp2, "state").to_ascii_lowercase();
+                }
+            }
+        }
+    }
     sock.close_graceful();
 
-    let raw_state = extract_json_str(&resp, "state").to_ascii_lowercase();
     if raw_state.is_empty() {
         return None;
     }
@@ -479,6 +522,10 @@ mod tests {
         let reg_new = build_register_payload(None);
         assert!(reg_new.contains("\"pairingType\":\"PROMPT\""));
         assert!(reg_new.contains("CONTROL_POWER"));
+        assert!(reg_new.contains("READ_POWER_STATE"));
+        assert!(reg_new.contains("CONTROL_TV_SCREEN"));
+        assert!(!reg_new.contains("READ_RUNNING_APPS")); // least-privilege scopes only
+        assert!(!reg_new.contains("WRITE_NOTIFICATION_TOAST"));
         assert!(!reg_new.contains("client-key"));
         assert!(!reg_new.contains("signed")); // must not include blacklisted legacy signed block
 
@@ -488,6 +535,11 @@ mod tests {
         let req = build_ssap_request("r1", "ssap://com.webos.service.tvpower/power/turnOffScreen", Some("{\"standbyMode\":\"active\"}"));
         assert!(req.contains("\"uri\":\"ssap://com.webos.service.tvpower/power/turnOffScreen\""));
         assert!(req.contains("\"standbyMode\":\"active\""));
+
+        assert!(is_ssap_error(""));
+        assert!(is_ssap_error(r#"{"type":"error","error":"404"}"#));
+        assert!(is_ssap_error(r#"{"type":"response","payload":{"returnValue":false}}"#));
+        assert!(!is_ssap_error(r#"{"type":"response","payload":{"returnValue":true}}"#));
     }
 
     #[test]

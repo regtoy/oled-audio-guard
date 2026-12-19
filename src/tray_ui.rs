@@ -1,6 +1,6 @@
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -136,6 +136,8 @@ impl SleepSource {
 struct SharedMonitorState {
     running: AtomicBool,
     sleep_source: AtomicU8,
+    sleep_session_id: AtomicUsize,
+    wake_check_in_flight: AtomicBool,
     used_tizen: AtomicBool,
     used_webos: AtomicBool,
     lang_code: AtomicU8,
@@ -164,7 +166,7 @@ struct TelemetrySnapshot {
     cached_audio_status: String,
     target_display_name: String,
     status_dialog_text: Option<String>,
-    tizen_picture_off_failed: bool,
+    failed_sleep_session_id: usize,
 }
 
 impl SharedMonitorState {
@@ -196,12 +198,12 @@ impl SharedMonitorState {
 }
 
 enum TizenJob {
-    SendPictureOff(TizenConfig),
+    SendPictureOff(TizenConfig, usize),
     SendExit(TizenConfig),
-    CheckRemoteWake(TizenConfig),
-    WebOsOff(WebOsConfig),
+    CheckRemoteWake(TizenConfig, usize),
+    WebOsOff(WebOsConfig, usize),
     WebOsOn(WebOsConfig),
-    WebOsCheckWake(WebOsConfig),
+    WebOsCheckWake(WebOsConfig, usize),
     FetchStatusDialog(TizenConfig, WebOsConfig, PanelMethod, String, String, Lang),
 }
 
@@ -218,6 +220,7 @@ struct AppController {
     menu_displays: Vec<DisplayInfo>,
     saved_refresh_rate: u32,
     sleep_source: SleepSource,
+    sleep_session_id: usize,
     used_tizen: bool,
     used_webos: bool,
     hotkey_ok: bool,
@@ -506,19 +509,28 @@ impl AppController {
             }
         }
 
+        self.sleep_session_id = self.sleep_session_id.wrapping_add(1).max(1);
+        let sid = self.sleep_session_id;
+        self.shared.sleep_session_id.store(sid, Ordering::SeqCst);
+
         self.used_tizen = false;
         self.used_webos = false;
         if self.settings.panel_method == PanelMethod::Tizen && self.tizen_cfg.is_configured() {
             self.used_tizen = true;
             let _ = self
                 .tizen_tx
-                .send(TizenJob::SendPictureOff(self.tizen_cfg.clone()));
+                .send(TizenJob::SendPictureOff(self.tizen_cfg.clone(), sid));
         } else if self.settings.panel_method == PanelMethod::WebOs && self.webos_cfg.is_configured()
         {
             self.used_webos = true;
-            let _ = self.tizen_tx.send(TizenJob::WebOsOff(self.webos_cfg.clone()));
-        } else if let Some(ref mut bo) = self.blackout {
-            bo.show_cover(target.bounds);
+            let _ = self
+                .tizen_tx
+                .send(TizenJob::WebOsOff(self.webos_cfg.clone(), sid));
+        } else {
+            // Blackout selected OR selected hardware method is not paired yet -> always cover display
+            if let Some(ref mut bo) = self.blackout {
+                bo.show_cover(target.bounds);
+            }
         }
 
         self.sleep_source = source;
@@ -560,6 +572,7 @@ impl AppController {
         self.used_webos = false;
         self.sleep_source = SleepSource::None;
         self.shared.sleep_source.store(0, Ordering::SeqCst);
+        self.shared.sleep_session_id.store(0, Ordering::SeqCst);
         self.shared.used_tizen.store(false, Ordering::SeqCst);
         self.shared.used_webos.store(false, Ordering::SeqCst);
         self.shared
@@ -643,12 +656,14 @@ impl AppController {
         }
     }
 
-    fn on_tizen_done(&mut self) {
+    fn on_tizen_done(&mut self, sid: usize) {
         let mut fallback_needed = false;
-        if let Ok(mut tel) = self.shared.telemetry.lock() {
-            if tel.tizen_picture_off_failed {
-                tel.tizen_picture_off_failed = false;
-                fallback_needed = true;
+        if sid != 0 && sid == self.sleep_session_id {
+            if let Ok(mut tel) = self.shared.telemetry.lock() {
+                if tel.failed_sleep_session_id == sid {
+                    tel.failed_sleep_session_id = 0;
+                    fallback_needed = true;
+                }
             }
         }
         if fallback_needed && self.sleep_source != SleepSource::None {
@@ -1052,6 +1067,17 @@ impl AppController {
                 } else {
                     format!("{} ({})", self.current_hotkey_label(), s.hk_status_conflict)
                 };
+                let method_lbl = match self.settings.panel_method {
+                    PanelMethod::Tizen if !self.tizen_cfg.is_configured() => {
+                        format!("{} ({} -> {})", s.menu_method_tizen, s.st_not_paired, s.menu_method_blackout)
+                    }
+                    PanelMethod::Tizen => s.menu_method_tizen.to_string(),
+                    PanelMethod::WebOs if !self.webos_cfg.is_configured() => {
+                        format!("{} ({} -> {})", s.menu_method_webos, s.st_not_paired, s.menu_method_blackout)
+                    }
+                    PanelMethod::WebOs => s.menu_method_webos.to_string(),
+                    PanelMethod::Blackout => s.menu_method_blackout.to_string(),
+                };
                 let pre = format!(
                     "{} v5.3-beta.1\n\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {:.1}%\n{}: {}\n{}: {} ms",
                     s.app_name,
@@ -1062,11 +1088,7 @@ impl AppController {
                     s.st_safe_display,
                     safe_lbl,
                     s.st_method,
-                    match self.settings.panel_method {
-                        PanelMethod::Tizen => s.menu_method_tizen,
-                        PanelMethod::WebOs => s.menu_method_webos,
-                        PanelMethod::Blackout => s.menu_method_blackout,
-                    },
+                    method_lbl,
                     s.st_auto_timer,
                     passive_str,
                     s.st_media_guard,
@@ -1281,7 +1303,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_APP_TIZEN_DONE => {
-            app.on_tizen_done();
+            app.on_tizen_done(wparam);
             0
         }
         WM_APP_AUTO_SLEEP => {
@@ -1300,7 +1322,11 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_APP_REMOTE_WOKE => {
-            if app.sleep_source != SleepSource::None && (app.used_tizen || app.used_webos) {
+            if wparam != 0
+                && wparam == app.sleep_session_id
+                && app.sleep_source != SleepSource::None
+                && (app.used_tizen || app.used_webos)
+            {
                 app.restore_all(false);
             }
             0
@@ -1402,22 +1428,24 @@ fn spawn_tizen_worker(
                     break;
                 }
                 match job {
-                    TizenJob::SendPictureOff(cfg) => {
+                    TizenJob::SendPictureOff(cfg, sid) => {
                         let res = tizen::send_key(&cfg, "KEY_PICTURE_OFF");
                         if let Ok(mut tel) = shared.telemetry.lock() {
                             match res {
                                 Ok(s) => {
                                     tel.last_tizen_cmd = s;
-                                    tel.tizen_picture_off_failed = false;
+                                    if tel.failed_sleep_session_id == sid {
+                                        tel.failed_sleep_session_id = 0;
+                                    }
                                 }
                                 Err(e) => {
                                     tel.last_tizen_cmd = e;
-                                    tel.tizen_picture_off_failed = true;
+                                    tel.failed_sleep_session_id = sid;
                                 }
                             }
                         }
                         unsafe {
-                            PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, 0, 0);
+                            PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, sid, 0);
                         }
                     }
                     TizenJob::SendExit(cfg) => {
@@ -1436,31 +1464,35 @@ fn spawn_tizen_worker(
                             PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, 0, 0);
                         }
                     }
-                    TizenJob::CheckRemoteWake(cfg) => {
-                        if tizen::get_power_state(&cfg).as_deref() == Some("on")
-                            && shared.sleep_source.load(Ordering::Relaxed) != 0
+                    TizenJob::CheckRemoteWake(cfg, sid) => {
+                        if shared.sleep_session_id.load(Ordering::SeqCst) == sid
+                            && tizen::get_power_state(&cfg).as_deref() == Some("on")
+                            && shared.sleep_session_id.load(Ordering::SeqCst) == sid
                         {
                             unsafe {
-                                PostMessageW(hwnd_raw as HWND, WM_APP_REMOTE_WOKE, 0, 0);
+                                PostMessageW(hwnd_raw as HWND, WM_APP_REMOTE_WOKE, sid, 0);
                             }
                         }
+                        shared.wake_check_in_flight.store(false, Ordering::SeqCst);
                     }
-                    TizenJob::WebOsOff(cfg) => {
+                    TizenJob::WebOsOff(cfg, sid) => {
                         let res = webos::turn_off_screen(&cfg);
                         if let Ok(mut tel) = shared.telemetry.lock() {
                             match res {
                                 Ok(s) => {
                                     tel.last_tizen_cmd = s;
-                                    tel.tizen_picture_off_failed = false;
+                                    if tel.failed_sleep_session_id == sid {
+                                        tel.failed_sleep_session_id = 0;
+                                    }
                                 }
                                 Err(e) => {
                                     tel.last_tizen_cmd = e;
-                                    tel.tizen_picture_off_failed = true;
+                                    tel.failed_sleep_session_id = sid;
                                 }
                             }
                         }
                         unsafe {
-                            PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, 0, 0);
+                            PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, sid, 0);
                         }
                     }
                     TizenJob::WebOsOn(cfg) => {
@@ -1475,14 +1507,16 @@ fn spawn_tizen_worker(
                             PostMessageW(hwnd_raw as HWND, WM_APP_TIZEN_DONE, 0, 0);
                         }
                     }
-                    TizenJob::WebOsCheckWake(cfg) => {
-                        if webos::get_power_state(&cfg).as_deref() == Some("on")
-                            && shared.sleep_source.load(Ordering::Relaxed) != 0
+                    TizenJob::WebOsCheckWake(cfg, sid) => {
+                        if shared.sleep_session_id.load(Ordering::SeqCst) == sid
+                            && webos::get_power_state(&cfg).as_deref() == Some("on")
+                            && shared.sleep_session_id.load(Ordering::SeqCst) == sid
                         {
                             unsafe {
-                                PostMessageW(hwnd_raw as HWND, WM_APP_REMOTE_WOKE, 0, 0);
+                                PostMessageW(hwnd_raw as HWND, WM_APP_REMOTE_WOKE, sid, 0);
                             }
                         }
+                        shared.wake_check_in_flight.store(false, Ordering::SeqCst);
                     }
                     TizenJob::FetchStatusDialog(cfg, wcfg, method, prefix, target_name, lang) => {
                         let s = tr(lang);
@@ -1584,18 +1618,30 @@ fn spawn_monitor_worker(
                         .map(|t| t.elapsed().as_secs_f64())
                         .unwrap_or(0.0);
 
-                    if shared.used_tizen.load(Ordering::Relaxed) && slept_sec >= 3.0 && tick % 2 == 0
-                    {
-                        let cfg = TizenConfig::load();
-                        if cfg.is_configured() {
-                            let _ = tizen_tx.send(TizenJob::CheckRemoteWake(cfg));
-                        }
-                    }
-                    if shared.used_webos.load(Ordering::Relaxed) && slept_sec >= 3.0 && tick % 2 == 0
-                    {
-                        let cfg = WebOsConfig::load();
-                        if cfg.is_configured() {
-                            let _ = tizen_tx.send(TizenJob::WebOsCheckWake(cfg));
+                    let sid = shared.sleep_session_id.load(Ordering::SeqCst);
+                    if sid != 0 && slept_sec >= 3.0 && tick % 2 == 0 {
+                        if shared.used_tizen.load(Ordering::Relaxed) {
+                            let cfg = TizenConfig::load();
+                            if cfg.is_configured()
+                                && shared
+                                    .wake_check_in_flight
+                                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                    .is_ok()
+                                && tizen_tx.send(TizenJob::CheckRemoteWake(cfg, sid)).is_err()
+                            {
+                                shared.wake_check_in_flight.store(false, Ordering::SeqCst);
+                            }
+                        } else if shared.used_webos.load(Ordering::Relaxed) {
+                            let cfg = WebOsConfig::load();
+                            if cfg.is_configured()
+                                && shared
+                                    .wake_check_in_flight
+                                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                    .is_ok()
+                                && tizen_tx.send(TizenJob::WebOsCheckWake(cfg, sid)).is_err()
+                            {
+                                shared.wake_check_in_flight.store(false, Ordering::SeqCst);
+                            }
                         }
                     }
 
@@ -1811,6 +1857,8 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
         let shared = Arc::new(SharedMonitorState {
             running: AtomicBool::new(true),
             sleep_source: AtomicU8::new(0),
+            sleep_session_id: AtomicUsize::new(0),
+            wake_check_in_flight: AtomicBool::new(false),
             used_tizen: AtomicBool::new(false),
             used_webos: AtomicBool::new(false),
             lang_code: AtomicU8::new(if settings.language == Lang::Tr { 0 } else { 1 }),
@@ -1844,6 +1892,7 @@ pub fn run_tray_app(start_in_audio_only: bool, force_wizard: bool, start_instant
             menu_displays: Vec::new(),
             saved_refresh_rate: 0,
             sleep_source: SleepSource::None,
+            sleep_session_id: 0,
             used_tizen: false,
             used_webos: false,
             hotkey_ok: false,

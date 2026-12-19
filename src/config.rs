@@ -1,5 +1,8 @@
 ﻿use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
@@ -135,9 +138,7 @@ impl TizenConfig {
     }
 
     pub fn save(&self) -> bool {
-        let dir = app_data_dir();
-        let path = dir.join("tizen.json");
-        let tmp = dir.join("tizen.json.tmp");
+        let path = app_data_dir().join("tizen.json");
         let json = format!(
             "{{\r\n  \"ip\": \"{}\",\r\n  \"token\": \"{}\",\r\n  \"appName\": \"{}\",\r\n  \"deviceName\": \"{}\",\r\n  \"modelName\": \"{}\"\r\n}}\r\n",
             escape_json(&self.ip),
@@ -146,11 +147,7 @@ impl TizenConfig {
             escape_json(&self.device_name),
             escape_json(&self.model_name),
         );
-        if fs::write(&tmp, json).is_ok() {
-            fs::rename(&tmp, &path).is_ok()
-        } else {
-            false
-        }
+        atomic_write_file(&path, &json)
     }
 }
 
@@ -198,9 +195,7 @@ impl WebOsConfig {
     }
 
     pub fn save(&self) -> bool {
-        let dir = app_data_dir();
-        let path = dir.join("webos.json");
-        let tmp = dir.join("webos.json.tmp");
+        let path = app_data_dir().join("webos.json");
         let json = format!(
             "{{\r\n  \"ip\": \"{}\",\r\n  \"clientKey\": \"{}\",\r\n  \"port\": \"{}\",\r\n  \"deviceName\": \"{}\"\r\n}}\r\n",
             escape_json(&self.ip),
@@ -208,11 +203,7 @@ impl WebOsConfig {
             self.port,
             escape_json(&self.device_name),
         );
-        if fs::write(&tmp, json).is_ok() {
-            fs::rename(&tmp, &path).is_ok()
-        } else {
-            false
-        }
+        atomic_write_file(&path, &json)
     }
 }
 
@@ -321,11 +312,12 @@ impl AppSettings {
 
     pub fn serialize(&self) -> String {
         format!(
-            "Language={}\r\nTargetDisplayId={}\r\nSafeDisplayId={}\r\nSetupCompleted={}\r\nPanelMethod={}\r\nLockCursor={}\r\nRescueWindows={}\r\nEco60Hz={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nHotkeyModifiers={}\r\nHotkeyVk={}\r\n",
+            "Language={}\r\nTargetDisplayId={}\r\nSafeDisplayId={}\r\nSetupCompleted={}\r\nUseTizenPictureOff={}\r\nPanelMethod={}\r\nLockCursor={}\r\nRescueWindows={}\r\nEco60Hz={}\r\nAutoIdleMinutes={}\r\nIndependentOledIdle={}\r\nAutoWakeOnActivity={}\r\nHotkeyModifiers={}\r\nHotkeyVk={}\r\n",
             self.language.code(),
             self.target_display_id,
             self.safe_display_id,
             if self.setup_completed { 1 } else { 0 },
+            if self.panel_method == PanelMethod::Tizen { 1 } else { 0 },
             self.panel_method.code(),
             if self.lock_cursor { 1 } else { 0 },
             if self.rescue_windows { 1 } else { 0 },
@@ -348,12 +340,8 @@ impl AppSettings {
     }
 
     pub fn save(&self) {
-        let dir = app_data_dir();
-        let path = dir.join("settings.ini");
-        let tmp = dir.join("settings.ini.tmp");
-        if fs::write(&tmp, self.serialize()).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
+        let path = app_data_dir().join("settings.ini");
+        let _ = atomic_write_file(&path, &self.serialize());
     }
 }
 
@@ -388,13 +376,35 @@ pub fn extract_json_str(json: &str, key: &str) -> String {
     out
 }
 
-pub fn write_state_atomic(content: &str) {
-    let dir = app_data_dir();
-    let path = dir.join("state.txt");
-    let tmp = dir.join("state.txt.tmp");
-    if fs::write(&tmp, content).is_ok() {
-        let _ = fs::rename(&tmp, &path);
+/// Atomically writes and replaces `path` on Windows using `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`.
+pub fn atomic_write_file(path: &Path, content: &str) -> bool {
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    if fs::write(&tmp, content).is_err() {
+        return false;
     }
+    let tmp_w = to_wide(&tmp.to_string_lossy());
+    let dst_w = to_wide(&path.to_string_lossy());
+    let moved = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) != 0
+    };
+    if moved {
+        true
+    } else {
+        // Fallback if MoveFileExW fails transiently
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).is_ok()
+    }
+}
+
+pub fn write_state_atomic(content: &str) {
+    let path = app_data_dir().join("state.txt");
+    let _ = atomic_write_file(&path, content);
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -498,11 +508,21 @@ mod tests {
 
     #[test]
     fn test_legacy_settings_parse() {
-        let legacy = "UseTizenPictureOff=1\r\nIndependentG8Idle=0\r\nAutoIdleMinutes=10\r\n";
-        let parsed = AppSettings::parse(legacy);
-        assert_eq!(parsed.panel_method, PanelMethod::Tizen);
-        assert!(!parsed.independent_oled_idle);
-        assert_eq!(parsed.auto_idle_minutes, 10);
+        // Non-default UseTizenPictureOff=0 must resolve to Blackout (proves legacy key is honored)
+        let legacy_off = "UseTizenPictureOff=0\r\nIndependentG8Idle=0\r\nAutoIdleMinutes=10\r\n";
+        let parsed_off = AppSettings::parse(legacy_off);
+        assert_eq!(parsed_off.panel_method, PanelMethod::Blackout);
+        assert!(!parsed_off.independent_oled_idle);
+        assert_eq!(parsed_off.auto_idle_minutes, 10);
+
+        // Newer PanelMethod overrides backward-compat UseTizenPictureOff
+        let mixed = "UseTizenPictureOff=0\r\nPanelMethod=webos\r\n";
+        let parsed_mixed = AppSettings::parse(mixed);
+        assert_eq!(parsed_mixed.panel_method, PanelMethod::WebOs);
+
+        // Legacy UseTizenPictureOff=1 remains Tizen
+        let legacy_on = "UseTizenPictureOff=1\r\n";
+        assert_eq!(AppSettings::parse(legacy_on).panel_method, PanelMethod::Tizen);
     }
 
     #[test]

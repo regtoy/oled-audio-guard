@@ -724,13 +724,19 @@ impl WizardState {
             .name("wiz-pair".to_string())
             .spawn(move || {
                 let res = match proto {
-                    SmartDeviceKind::Tizen => tizen::pair_device(&ip, &app_name, &cancel).map(|c| {
-                        c.save();
-                        PairedCfg::Tizen(c)
+                    SmartDeviceKind::Tizen => tizen::pair_device(&ip, &app_name, &cancel).and_then(|c| {
+                        if c.save() {
+                            Ok(PairedCfg::Tizen(c))
+                        } else {
+                            Err(PairError::ConnectionFailed)
+                        }
                     }),
-                    SmartDeviceKind::WebOs => webos::pair_device(&ip, &cancel).map(|c| {
-                        c.save();
-                        PairedCfg::WebOs(c)
+                    SmartDeviceKind::WebOs => webos::pair_device(&ip, &cancel).and_then(|c| {
+                        if c.save() {
+                            Ok(PairedCfg::WebOs(c))
+                        } else {
+                            Err(PairError::ConnectionFailed)
+                        }
                     }),
                 };
                 if let Ok(mut lock) = async_res.lock() {
@@ -807,8 +813,7 @@ impl WizardState {
                     match webos::turn_off_screen(&wcfg) {
                         Ok(_) => {
                             thread::sleep(Duration::from_millis(2000));
-                            let _ = webos::turn_on_screen(&wcfg);
-                            Ok(())
+                            webos::turn_on_screen(&wcfg).map(|_| ())
                         }
                         Err(e) => Err(e),
                     }
